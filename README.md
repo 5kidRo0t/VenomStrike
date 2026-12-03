@@ -47,7 +47,7 @@ que dejo de ejemplo y guardarlo en la carpeta /modules como "full_sha256.txt" y/
 La herramienta puede seguir actualizándose ejecutando el script venom_update.py
 
 Si tienes cualquier duda o problema, no dudes en escribirme a:
-📩 skidoroot@gmail.com
+📩 skidoxroot@gmail.com
 
 Gracias por usar VenomStrike.
 
@@ -66,7 +66,7 @@ You can use either file or both. VenomStrike will automatically recognize them. 
 
 The tool can still be updated by running the venom_update.py script.
 
-If you have any questions or encounter any issues, feel free to contact me: 📩 skidoroot@gmail.com
+If you have any questions or encounter any issues, feel free to contact me: 📩 skidoxroot@gmail.com
 
 Thank you for using VenomStrike!
 
