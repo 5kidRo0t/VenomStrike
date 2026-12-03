@@ -12,7 +12,7 @@ La herramienta puede seguir actualizándose ejecutando el script venom_update.py
 
 Si en algún momento decidiste no descargar los hashes MD5, puedes hacerlo más adelante con el parámetro -md5 (ejemplo: python3 venomstrike.py -md5).
 
-Si tienes cualquier duda o problema, no dudes en escribirme a: skidoroot@gmail.com
+Si tienes cualquier duda o problema, no dudes en escribirme a: skidoxroot@gmail.com
 
 Gracias por usar VenomStrike.
 
@@ -27,7 +27,7 @@ The tool can still be updated by running the venom_update.py script, but now you
 
 If at any point you decided not to download the MD5 hashes, you can do so later with the -md5 parameter (example: python3 venomstrike.py -md5).
 
-If you have any questions or issues, feel free to contact me at: skidoroot@gmail.com
+If you have any questions or issues, feel free to contact me at: skidoxroot@gmail.com
 
 Thank you for using VenomStrike.
 
