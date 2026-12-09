@@ -11,6 +11,8 @@
 
 <img width="787" height="651" alt="Screenshot_20261209_124720" src="https://github.com/user-attachments/assets/be19efad-d5bf-4293-aa62-4d878d512aa3" />
 
+---
+
 VenomStrike está evolucionando de una herramienta de análisis estático de malware a una **plataforma local de análisis de malware**, diseñada para centralizar la gestión de muestras, la coordinación de herramientas de análisis y la generación de informes mediante una interfaz web unificada.
 
 Los próximos cambios introducirán un núcleo central encargado de recibir muestras de malware, calcular y gestionar hashes criptográficos, evitar envíos duplicados, coordinar las herramientas de análisis y proporcionar la comunicación entre los distintos componentes y la interfaz web.
@@ -36,6 +38,7 @@ El objetivo principal es construir un entorno de análisis de malware modular, e
 **Este proyecto se encuentra en desarrollo. La arquitectura, las integraciones y la interfaz web se irán incorporando progresivamente en próximas versiones.**
 
 ---
+
 ## 🇬🇧 A New Direction
 
 <img width="787" height="651" alt="Screenshot_20261209_124720" src="https://github.com/user-attachments/assets/be19efad-d5bf-4293-aa62-4d878d512aa3" />
