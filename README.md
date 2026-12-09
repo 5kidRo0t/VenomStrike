@@ -6,7 +6,37 @@
 
 # VenomStrike by 5kidRo0t ver. 1.3 🏴‍☠️
 
-## A New Direction
+---
+## 🇪🇸 Una nueva dirección
+
+<img width="787" height="651" alt="Screenshot_20261209_124720" src="https://github.com/user-attachments/assets/be19efad-d5bf-4293-aa62-4d878d512aa3" />
+
+VenomStrike está evolucionando de una herramienta de análisis estático de malware a una **plataforma local de análisis de malware**, diseñada para centralizar la gestión de muestras, la coordinación de herramientas de análisis y la generación de informes mediante una interfaz web unificada.
+
+Los próximos cambios introducirán un núcleo central encargado de recibir muestras de malware, calcular y gestionar hashes criptográficos, evitar envíos duplicados, coordinar las herramientas de análisis y proporcionar la comunicación entre los distintos componentes y la interfaz web.
+
+### Funcionalidades previstas
+
+- **Gestión centralizada de muestras:** Cada muestra de malware única tendrá su propio registro, identificado principalmente mediante su hash SHA-256, conservando SHA-512 y MD5 como identificadores adicionales.
+- **Análisis estático:** Integración de las herramientas de Hextopsy, incluyendo Binwalk, PECheck, PEframe, FLOSS, ExifTool y Strings.
+- **Integración de YARA:** Generación automática de reglas YARA e identificación de muestras mediante una colección dedicada de reglas.
+- **Detección antivirus:** Integración de ClamAV para identificar amenazas conocidas y obtener las firmas de detección disponibles.
+- **Análisis dinámico:** Integración de CAPE Sandbox para ejecutar muestras en un entorno virtual aislado y recuperar los resultados del análisis de comportamiento.
+- **Interfaz web unificada:** Una interfaz web local desde la que consultar muestras, examinar los resultados de los análisis, visualizar información sobre el comportamiento del malware y acceder a informes y artefactos extraídos.
+- **Generación centralizada de informes:** Los resultados de los análisis estáticos y dinámicos estarán asociados a sus correspondientes registros de muestras, ofreciendo una visión unificada de cada archivo analizado.
+
+### Arquitectura
+
+VenomStrike actuará como el componente central de toda la plataforma. En lugar de sustituir las herramientas de análisis existentes, se encargará de coordinarlas, recopilar sus resultados, organizar la información obtenida y exponerla mediante su propia API local.
+
+CAPE Sandbox proporcionará las capacidades de análisis dinámico, mientras que Hextopsy y los componentes integrados de YARA y ClamAV aportarán las capacidades de análisis estático y detección.
+
+El objetivo principal es construir un entorno de análisis de malware modular, extensible y de funcionamiento local, en el que cada muestra única se registre y analice una sola vez, manteniendo sus hashes, información de detección, informes y artefactos extraídos organizados en un único lugar.
+
+**Este proyecto se encuentra en desarrollo. La arquitectura, las integraciones y la interfaz web se irán incorporando progresivamente en próximas versiones.**
+
+---
+## 🇬🇧 A New Direction
 
 <img width="787" height="651" alt="Screenshot_20261209_124720" src="https://github.com/user-attachments/assets/be19efad-d5bf-4293-aa62-4d878d512aa3" />
 
