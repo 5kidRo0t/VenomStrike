@@ -6,7 +6,6 @@
 
 # VenomStrike by 5kidRo0t ver. 1.3 🏴‍☠️
 
----
 ## 🇪🇸 Una nueva dirección
 
 <img width="787" height="651" alt="Screenshot_20261209_124720" src="https://github.com/user-attachments/assets/be19efad-d5bf-4293-aa62-4d878d512aa3" />
