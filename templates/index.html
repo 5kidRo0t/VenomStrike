@@ -12,10 +12,28 @@
         <p>Malware Analysis Platform</p>
     </header>
 
+    <hr>
+
     <main>
-        <h2>Dashboard</h2>
-        <p>Welcome to VenomStrike.</p>
-        <p>Web interface is running successfully.</p>
+        <h2>Submit a sample</h2>
+
+        <form action="/submit" method="POST" enctype="multipart/form-data">
+
+            <label for="sample">Select a file for analysis:</label>
+
+            <input type="file" id="sample" name="sample" required>
+
+            <button type="submit">Submit for analysis</button>
+
+        </form>
+
+        <hr>
+
+        {% if message %}
+            <h2>Analysis Status</h2>
+            <p>{{ message }}</p>
+        {% endif %}
+
     </main>
 
 </body>

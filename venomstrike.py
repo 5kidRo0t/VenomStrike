@@ -1,4 +1,3 @@
-
 # VenomStrike - Malware scanner
 # Copyright (c) 2025 5kidRo0t
 #
@@ -25,8 +24,9 @@ import time
 import signal
 import socket
 from pathlib import Path
-
-from flask import Flask
+from flask import Flask, render_template, request
+from werkzeug.utils import secure_filename
+from threading import Lock
 
 
 CAPE_SERVICES = (
@@ -134,46 +134,76 @@ def wait_for_cape(timeout=CAPE_START_TIMEOUT):
     return False
 
 
+def stop_previous_flask():
+    """Stop only listeners belonging to this project's Flask application."""
+    ss = shutil.which("ss")
+    if ss is None:
+        raise CapeManagerError("ss is not available.")
+
+    import re
+
+    result = subprocess.run(
+        [ss, "-H", "-ltnp", "sport = :8080"],
+        capture_output=True, text=True, check=True
+    )
+    if not result.stdout.strip():
+        return
+
+    pids = set(int(pid) for pid in re.findall(r"pid=(\d+)", result.stdout))
+    if not pids:
+        raise CapeManagerError("Port 8080 is occupied by an unknown process.")
+
+    project = Path(__file__).resolve().parent
+    for pid in pids:
+        proc = Path("/proc") / str(pid)
+        try:
+            args = (proc / "cmdline").read_bytes().split(b"\0")
+            args = [os.fsdecode(arg) for arg in args if arg]
+            cwd = (proc / "cwd").resolve(strict=True)
+            owner = proc.stat().st_uid
+        except OSError as error:
+            raise CapeManagerError(f"Cannot identify PID {pid}: {error}") from error
+
+        direct = len(args) >= 2 and Path(args[0]).name.startswith("python") and args[1] in ("venomstrike.py", str(project / "venomstrike.py"))
+        flask_cli = (args[1:3] == ["-m", "flask"] or (args and Path(args[0]).name == "flask") or (len(args) >= 2 and Path(args[1]).name == "flask")) and "run" in args and ("app" in args or "venomstrike" in args)
+        if owner != os.getuid() or cwd != project or not (direct or flask_cli) or pid == os.getpid():
+            raise CapeManagerError(f"Port 8080 belongs to an unrecognized process (PID {pid}).")
+
+    for pid in pids:
+        print(f"[VenomStrike] Stopping previous Flask process (PID {pid})...")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        result = subprocess.run([ss, "-H", "-ltn", "sport = :8080"], capture_output=True, text=True, check=True)
+        if not result.stdout.strip():
+            return
+        time.sleep(0.25)
+    raise CapeManagerError("Port 8080 did not become available.")
+
+
 def start_cape_session():
-    active_services = get_active_cape_services()
-
-    if active_services:
-        if is_cape_available():
-            print("[CAPE] An existing CAPE session is already available.")
-            print("[CAPE] VenomStrike will not stop this external session.")
-            return False
-
-        names = ", ".join(active_services)
-        raise CapeManagerError(
-            "Some CAPE services are already active, but the web "
-            f"interface is unavailable: {names}. "
-            "Check the CAPE services before continuing."
-        )
-
-    if is_cape_available():
-        raise CapeManagerError(
-            "Port 8000 is already in use, but no CAPE services "
-            "were detected. Refusing to manage an unknown process."
-        )
-
     authenticate_user()
+    stop_previous_flask()
+    print("[CAPE] Stopping previous services...")
+    run_systemctl("stop")
+    if is_cape_available():
+        raise CapeManagerError("Port 8000 remains occupied after stopping CAPE.")
+
     print("[CAPE] Starting services...")
-    run_systemctl("start")
-
-    if not wait_for_cape():
-        print("[CAPE][ERROR] Web interface did not become available.")
-
+    try:
+        run_systemctl("start")
+        if not wait_for_cape():
+            raise CapeManagerError("CAPE failed to become available on port 8000.")
+    except (CapeManagerError, KeyboardInterrupt):
         try:
             run_systemctl("stop")
         except CapeManagerError as error:
-            print(
-                f"[CAPE][ERROR] Startup rollback failed: {error}",
-                file=sys.stderr
-            )
-
-        raise CapeManagerError(
-            "CAPE failed to become available on port 8000."
-        )
+            print(f"[CAPE][ERROR] Startup rollback failed: {error}", file=sys.stderr)
+        raise
 
     print("[CAPE] Services started successfully.")
     print("[CAPE] Web interface: http://127.0.0.1:8000/")
@@ -204,6 +234,12 @@ yaragen_module = script / "modules" / "yaragen.py"
 yara_rules_folder = script / "modules" / "yar_rules"
 
 app = Flask(__name__)
+
+MAX_SAMPLE_SIZE = 100 * 1024 * 1024
+
+app.config["MAX_CONTENT_LENGTH"] = MAX_SAMPLE_SIZE + 1024 * 1024
+
+analysis_lock = Lock()
 
 
 TOOLS = {
@@ -517,22 +553,101 @@ def analyze_sample(sample_path):
 
     return True
 
-
 @app.route("/")
 def index():
-    return """
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-        <meta charset="UTF-8">
-        <title>VenomStrike</title>
-    </head>
-    <body>
-        <h1>VenomStrike</h1>
-        <p>Malware analysis platform is running.</p>
-    </body>
-    </html>
-    """
+    return render_template("index.html")
+
+
+@app.route("/submit", methods=["POST"])
+def submit_sample():
+    uploaded_file = request.files.get("sample")
+
+    if uploaded_file is None or not uploaded_file.filename:
+        return render_template(
+            "index.html",
+            message="No file selected."
+        ), 400
+
+    filename = secure_filename(uploaded_file.filename)
+
+    if not filename:
+        filename = "sample.bin"
+
+    if not analysis_lock.acquire(blocking=False):
+        return render_template(
+            "index.html",
+            message="Another analysis is currently running."
+        ), 409
+
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="venomstrike_"
+        ) as temp_dir:
+
+            sample_path = Path(temp_dir) / filename
+
+            uploaded_file.save(str(sample_path))
+
+            sample_size = sample_path.stat().st_size
+
+            if sample_size == 0:
+                return render_template(
+                    "index.html",
+                    message="The submitted file is empty."
+                ), 400
+
+            if sample_size > MAX_SAMPLE_SIZE:
+                return render_template(
+                    "index.html",
+                    message="Maximum sample size exceeded."
+                ), 413
+
+            print(f"[VenomStrike] Sample received: {filename}")
+
+            sha256_hash, _, _ = calculate_hashes(sample_path)
+
+            print(f"[VenomStrike] SHA256: {sha256_hash}")
+            print("[VenomStrike] Starting static analysis...")
+
+            result = analyze_sample(sample_path)
+
+            if not result:
+                print("[VenomStrike] Duplicate sample detected.")
+
+                return render_template(
+                    "index.html",
+                    message=f"Sample already registered: {sha256_hash}"
+                )
+
+            print("[VenomStrike] Static analysis completed.")
+
+            return render_template(
+                "index.html",
+                message=f"Static analysis completed. SHA256: {sha256_hash}"
+            )
+
+    except Exception as error:
+        print(
+            f"[VenomStrike][ERROR] Analysis failed: {error}",
+            file=sys.stderr
+        )
+
+        return render_template(
+            "index.html",
+            message="Analysis failed. Check the terminal for details."
+        ), 500
+
+    finally:
+        analysis_lock.release()
+
+
+@app.errorhandler(413)
+def file_too_large(error):
+    return render_template(
+        "index.html",
+        message="Maximum sample size exceeded."
+    ), 413
+
 
 
 @app.route("/health")
@@ -570,10 +685,17 @@ def main():
         print(f"[CAPE][ERROR] {error}", file=sys.stderr)
         return 1
 
-    except KeyboardInterrupt:
-        print("\\n[VenomStrike] Shutdown requested.")
+    except SystemExit as error:
+        print(
+            f"[VenomStrike][ERROR] Flask exited: {error.code}",
+            file=sys.stderr
+        )
+        return 1
 
-    except OSError as error:
+    except KeyboardInterrupt:
+        print("\n[VenomStrike] Shutdown requested.")
+
+    except (OSError, subprocess.CalledProcessError) as error:
         print(
             f"[VenomStrike][ERROR] {error}",
             file=sys.stderr
