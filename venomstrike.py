@@ -17,6 +17,7 @@
 import os
 import sys
 import hashlib
+import json
 import subprocess
 import shutil
 import tempfile
@@ -27,6 +28,15 @@ from pathlib import Path
 from flask import Flask, render_template, request
 from werkzeug.utils import secure_filename
 from threading import Lock
+from modules.cape_api import (
+    CapeAPIError,
+    check_connection,
+    get_report,
+    find_existing_analysis,
+    submit_sample as submit_to_cape,
+    wait_for_analysis
+)
+from modules.cape_parser import process_report, CapeParserError
 
 
 CAPE_SERVICES = (
@@ -288,33 +298,22 @@ def calculate_hashes(path):
     )
 
 
+def is_sample_registered(sha256_hash, sha512_hash):
+    for hash_file, digest in ((sha256_file, sha256_hash), (sha512_file, sha512_hash)):
+        if hash_file.is_file():
+            with hash_file.open(encoding="utf-8") as file:
+                if any(line.strip() == digest for line in file):
+                    return True
+    return False
+
+
 def register_hashes(sha256_hash, sha512_hash):
     hashes_dir.mkdir(parents=True, exist_ok=True)
-
-    with open(sha256_file, "a+", encoding="utf-8") as f256:
-        f256.seek(0)
-        registered_sha256 = {
-            line.strip() for line in f256
-        }
-
-    with open(sha512_file, "a+", encoding="utf-8") as f512:
-        f512.seek(0)
-        registered_sha512 = {
-            line.strip() for line in f512
-        }
-
-    if (
-        sha256_hash in registered_sha256
-        or sha512_hash in registered_sha512
-    ):
-        return False
-
-    with open(sha256_file, "a", encoding="utf-8") as f256:
-        f256.write(sha256_hash + "\n")
-
-    with open(sha512_file, "a", encoding="utf-8") as f512:
-        f512.write(sha512_hash + "\n")
-
+    for hash_file, digest in ((sha256_file, sha256_hash), (sha512_file, sha512_hash)):
+        with hash_file.open("a+", encoding="utf-8") as file:
+            file.seek(0)
+            if digest not in {line.strip() for line in file}:
+                file.write(digest + "\n")
     return True
 
 
@@ -516,42 +515,90 @@ def save_yara_report(output_dir, matches, status):
         else:
             report.write("No YARA matches found.\n")
 
+def write_json_report(path, data):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as file:
+            json.dump(data, file, indent=2, ensure_ascii=False)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def collect_cape_report(task_id, output_dir, sha256_hash):
+    report = get_report(task_id)
+    digest = report.get("target", {}).get("file", {}).get("sha256")
+    if not isinstance(digest, str) or digest.lower() != sha256_hash:
+        raise CapeAPIError("CAPE report SHA256 does not match the sample")
+    report_path = output_dir / "cape.json"
+    write_json_report(report_path, report)
+    print(f"[CAPE] Report saved: {report_path}")
+    return report_path
+
 
 def analyze_sample(sample_path):
     sample = Path(sample_path).resolve()
-
     if not sample.is_file():
         raise FileNotFoundError("Sample file not found.")
 
     sha256_hash, sha512_hash, md5_hash = calculate_hashes(sample)
-
-    if not register_hashes(sha256_hash, sha512_hash):
-        return False
-
     output_dir = malware_info / sha256_hash
     output_dir.mkdir(parents=True, exist_ok=True)
+    metadata_path = output_dir / "metadata.json"
+    metadata = {
+        "sha256": sha256_hash, "sha512": sha512_hash, "md5": md5_hash,
+        "filename": sample.name, "size": sample.stat().st_size,
+        "static_status": "pending", "cape_status": "pending", "cape_task_id": None
+    }
+    if is_sample_registered(sha256_hash, sha512_hash) and metadata_path.is_file():
+        with metadata_path.open(encoding="utf-8") as file:
+            previous = json.load(file)
+        if (previous.get("static_status") == "completed"
+                and previous.get("cape_status") == "reported"
+                and (output_dir / "cape.json").is_file()):
+            previous["cape_summary"] = process_report(output_dir / "cape.json", output_dir)
+            return previous
 
-    hextopsy_results = analyze_with_hextopsy(sample, output_dir)
+    write_json_report(metadata_path, metadata)
+    try:
+        results = analyze_with_hextopsy(sample, output_dir)
+        matches, status = scan_with_yara_binary(yara_rules_folder, sample)
+        save_yara_report(output_dir, matches, status)
+        metadata["hextopsy"] = results
+        metadata["yara_status"] = status
+        metadata["yara_matches"] = matches or []
+        metadata["static_status"] = ("completed" if len(results) == len(TOOLS)
+            and all(value == "COMPLETED" for value in results.values())
+            and status == "COMPLETED" else "partial")
+        if metadata["static_status"] == "completed":
+            register_hashes(sha256_hash, sha512_hash)
+    except Exception:
+        metadata["static_status"] = "failed"
+        write_json_report(metadata_path, metadata)
+        raise
 
-    # YARA rule generation disabled.
-    # Automatic rule generation was considered unnecessary for the
-    # default VenomStrike workflow. The module is retained for users
-    # who want to enable, modify or extend this functionality.
+    try:
+        task_id = find_existing_analysis(sha256_hash)
+        metadata["cape_task_id"] = task_id
+        if task_id is None:
+            print("[CAPE] Submitting file to local sandbox...")
+            task_id = submit_to_cape(sample)
+            metadata["cape_task_id"] = task_id
+            metadata["cape_status"] = "submitted"
+            write_json_report(metadata_path, metadata)
+            wait_for_analysis(task_id)
+        report_path = collect_cape_report(task_id, output_dir, sha256_hash)
+        metadata["cape_summary"] = process_report(report_path, output_dir)
+        metadata["cape_status"] = "reported"
+    except (CapeAPIError, CapeParserError, OSError) as error:
+        metadata["cape_status"] = "failed"
+        metadata["cape_error"] = str(error)
+        print(f"[CAPE][ERROR] {error}", file=sys.stderr)
+    finally:
+        write_json_report(metadata_path, metadata)
 
-    # generate_yara(sample)
+    return metadata
 
-    yara_matches, yara_status = scan_with_yara_binary(
-        yara_rules_folder,
-        sample
-    )
-
-    save_yara_report(
-        output_dir,
-        yara_matches,
-        yara_status
-    )
-
-    return True
 
 @app.route("/")
 def index():
@@ -619,11 +666,13 @@ def submit_sample():
                     message=f"Sample already registered: {sha256_hash}"
                 )
 
-            print("[VenomStrike] Static analysis completed.")
+            print(f"[VenomStrike] Static: {result['static_status']}; CAPE: {result['cape_status']}")
 
             return render_template(
                 "index.html",
-                message=f"Static analysis completed. SHA256: {sha256_hash}"
+                result=result,
+                message=(f"Static: {result['static_status']}. "
+                         f"CAPE: {result['cape_status']}. SHA256: {sha256_hash}")
             )
 
     except Exception as error:
@@ -670,6 +719,13 @@ def main():
 
         cape_started = start_cape_session()
 
+        print("[CAPE] Checking REST API connection...")
+
+        if not check_connection():
+            raise CapeAPIError("CAPE REST API is not available.")
+
+        print("[CAPE] REST API connected successfully.")
+
         print("[VenomStrike] Starting Flask server...")
         print("[VenomStrike] Interface: http://127.0.0.1:8080/")
 
@@ -681,7 +737,7 @@ def main():
             threaded=True
         )
 
-    except CapeManagerError as error:
+    except (CapeManagerError, CapeAPIError) as error:
         print(f"[CAPE][ERROR] {error}", file=sys.stderr)
         return 1
 

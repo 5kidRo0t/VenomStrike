@@ -1,40 +1,38 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VenomStrike</title>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VenomStrike</title>
+<style>
+:root{color-scheme:dark;--bg:#101317;--panel:#191e25;--border:#343c46;--accent:#9bd36a;--muted:#aab4bf}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#e7ebef;font:15px/1.6 system-ui,sans-serif}header{border-bottom:1px solid var(--border);padding:24px max(24px,calc((100% - 1100px)/2));background:#15191e}h1{margin:0;color:var(--accent);letter-spacing:1px}header p{margin:0;color:var(--muted)}main{max-width:1100px;margin:auto;padding:24px}section{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:22px;margin-bottom:18px}h2{font-size:19px;margin:0 0 16px}form{display:flex;flex-wrap:wrap;gap:14px;align-items:center}input{max-width:100%}button{background:var(--accent);color:#14200d;border:0;border-radius:5px;padding:10px 18px;font-weight:700;cursor:pointer}button:disabled{opacity:.6;cursor:wait}dl{display:grid;grid-template-columns:minmax(100px,160px) 1fr;gap:8px 16px;margin:0}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}code,pre{font-family:monospace;overflow-wrap:anywhere;white-space:pre-wrap}pre{background:var(--bg);padding:12px;border-radius:5px;max-height:300px;overflow:auto}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px;border-bottom:1px solid var(--border)}.muted{color:var(--muted)}.error{color:#ffac9f}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}.metric{font-size:24px;font-weight:700} @media(max-width:500px){dl{grid-template-columns:1fr}main{padding:12px}}
+</style>
 </head>
 <body>
-
-    <header>
-        <h1>VenomStrike</h1>
-        <p>Malware Analysis Platform</p>
-    </header>
-
-    <hr>
-
-    <main>
-        <h2>Submit a sample</h2>
-
-        <form action="/submit" method="POST" enctype="multipart/form-data">
-
-            <label for="sample">Select a file for analysis:</label>
-
-            <input type="file" id="sample" name="sample" required>
-
-            <button type="submit">Submit for analysis</button>
-
-        </form>
-
-        <hr>
-
-        {% if message %}
-            <h2>Analysis Status</h2>
-            <p>{{ message }}</p>
-        {% endif %}
-
-    </main>
-
-</body>
-</html>
+<header><h1>VenomStrike</h1><p>Local Malware Analysis Platform</p></header>
+<main>
+<section><h2>Submit a sample</h2>
+<form action="/submit" method="POST" enctype="multipart/form-data" id="submit-form">
+<label for="sample">Select a file for analysis:</label><input type="file" id="sample" name="sample" required><button type="submit">Submit for analysis</button>
+</form><p class="muted" id="progress" role="status">Maximum sample size: 100 MB.</p></section>
+{% if message is defined and message %}<section role="status"><h2>Analysis status</h2><p>{{ message }}</p></section>{% endif %}
+{% if result is defined and result %}
+{% set cape = result.get('cape_summary') or {} %}
+{% set fi = cape.get('file_information') or {} %}
+{% set det = cape.get('detections', {}) %}
+{% set stats = cape.get('statistics') or {} %}
+{% if det is mapping %}{% set families = det.get('families') or [] %}{% else %}{% set families = det | selectattr('family', 'defined') | map(attribute='family') | unique | list %}{% endif %}
+<section><h2>File information</h2><dl>
+{% for key,label in [('filename','Filename'),('size','Size (bytes)'),('md5','MD5'),('sha256','SHA256'),('sha512','SHA512')] %}<dt>{{ label }}</dt><dd><code>{{ result.get(key, 'Unavailable') }}</code></dd>{% endfor %}
+<dt>File type</dt><dd>{{ fi.get('type') or cape.get('file_type') or 'Unavailable' }}</dd>
+</dl></section>
+<div class="grid"><section><h2>Static analysis</h2><p class="metric">{{ result.get('static_status','Unknown') }}</p><table><thead><tr><th>Tool</th><th>Status</th></tr></thead><tbody>{% for tool,status in (result.get('hextopsy') or {}).items() %}<tr><td>{{ tool }}</td><td>{{ status }}</td></tr>{% endfor %}</tbody></table></section>
+<section><h2>CAPE Sandbox</h2><p class="metric">{{ result.get('cape_status','Unknown') }}</p><dl><dt>Task ID</dt><dd>{{ result.get('cape_task_id') or 'Unavailable' }}</dd></dl>{% if result.get('cape_error') %}<p class="error">{{ result.cape_error }}</p>{% endif %}</section></div>
+<section><h2>Local YARA</h2><p>{{ result.get('yara_status','Unknown') }}</p>{% for match in result.get('yara_matches') or [] %}<pre>{{ match }}</pre>{% else %}<p class="muted">No matches available.</p>{% endfor %}</section>
+{% if cape %}
+{% set d = det if det is mapping else cape %}
+<section><h2>CAPE preliminary results</h2><dl><dt>Verdict</dt><dd>{{ d.get('malstatus') or 'Unavailable' }}</dd><dt>Score</dt><dd>{{ d.get('malscore') if d.get('malscore') is not none else 'Unavailable' }}</dd><dt>Families</dt><dd>{{ families | join(', ') or 'No family reported' }}</dd><dt>ClamAV</dt><dd>{{ d.get('clamav') or 'No result reported' }}</dd><dt>Signatures</dt><dd>{{ stats.get('signatures', cape.get('signature_count','Unavailable')) }}</dd><dt>Dropped files</dt><dd>{{ stats.get('dropped_files', cape.get('dropped_count','Unavailable')) }}</dd></dl></section>
+<section><h2>CAPE YARA detections</h2>{% for key in ['yara','cape_yara'] %}<h3>{{ key }}</h3>{% for match in d.get(key) or [] %}<pre>{{ match.get('name', 'Unnamed rule') if match is mapping else match }}</pre>{% else %}<p class="muted">No matches reported.</p>{% endfor %}{% endfor %}</section>
+{% endif %}{% endif %}
+</main><script>document.getElementById('submit-form').addEventListener('submit',function(){this.querySelector('button').disabled=true;document.getElementById('progress').textContent='Analysis request sent. Waiting for the server response…';});</script>
+</body></html>
