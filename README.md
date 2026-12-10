@@ -5,6 +5,7 @@
 <br>
 
 # VenomStrike by 5kidRo0t ver. WORKING :D
+# This project is being developed in collaboration with ChatGPT, an AI assistant.
 
 ## 🇪🇸 Una nueva dirección
 
