@@ -4,7 +4,7 @@
 
 <br>
 
-# VenomStrike by 5kidRo0t ver. 1.3 🏴‍☠️
+# VenomStrike by 5kidRo0t ver. WORKING :D
 
 ## 🇪🇸 Una nueva dirección
 
