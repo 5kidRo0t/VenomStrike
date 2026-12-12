@@ -7,64 +7,72 @@
 # VenomStrike by 5kidRo0t ver. WORKING :D
 ### ⚠️ This project is being developed in collaboration with ChatGPT, an AI assistant. 🙂
 
-## 🇪🇸 Una nueva dirección
+<img width="1536" height="1024" alt="file_000000003ba481f4a18a744a284c1baf" src="https://github.com/user-attachments/assets/12c47236-9467-413b-873b-2c241a73c570" />
 
-<img width="787" height="651" alt="Screenshot_20261209_124720" src="https://github.com/user-attachments/assets/be19efad-d5bf-4293-aa62-4d878d512aa3" />
-
----
-
-VenomStrike está evolucionando de una herramienta de análisis estático de malware a una **plataforma local de análisis de malware**, diseñada para centralizar la gestión de muestras, la coordinación de herramientas de análisis y la generación de informes mediante una interfaz web unificada.
-
-Los próximos cambios introducirán un núcleo central encargado de recibir muestras de malware, calcular y gestionar hashes criptográficos, evitar envíos duplicados, coordinar las herramientas de análisis y proporcionar la comunicación entre los distintos componentes y la interfaz web.
-
-### Funcionalidades previstas
-
-- **Gestión centralizada de muestras:** Cada muestra de malware única tendrá su propio registro, identificado principalmente mediante su hash SHA-256, conservando SHA-512 y MD5 como identificadores adicionales.
-- **Análisis estático:** Integración de las herramientas de Hextopsy, incluyendo Binwalk, PECheck, PEframe, FLOSS, ExifTool y Strings.
-- **Integración de YARA:** Generación automática de reglas YARA e identificación de muestras mediante una colección dedicada de reglas.
-- **Detección antivirus:** Integración de ClamAV para identificar amenazas conocidas y obtener las firmas de detección disponibles.
-- **Análisis dinámico:** Integración de CAPE Sandbox para ejecutar muestras en un entorno virtual aislado y recuperar los resultados del análisis de comportamiento.
-- **Interfaz web unificada:** Una interfaz web local desde la que consultar muestras, examinar los resultados de los análisis, visualizar información sobre el comportamiento del malware y acceder a informes y artefactos extraídos.
-- **Generación centralizada de informes:** Los resultados de los análisis estáticos y dinámicos estarán asociados a sus correspondientes registros de muestras, ofreciendo una visión unificada de cada archivo analizado.
-
-### Arquitectura
-
-VenomStrike actuará como el componente central de toda la plataforma. En lugar de sustituir las herramientas de análisis existentes, se encargará de coordinarlas, recopilar sus resultados, organizar la información obtenida y exponerla mediante su propia API local.
-
-CAPE Sandbox proporcionará las capacidades de análisis dinámico, mientras que Hextopsy y los componentes integrados de YARA y ClamAV aportarán las capacidades de análisis estático y detección.
-
-El objetivo principal es construir un entorno de análisis de malware modular, extensible y de funcionamiento local, en el que cada muestra única se registre y analice una sola vez, manteniendo sus hashes, información de detección, informes y artefactos extraídos organizados en un único lugar.
-
-**Este proyecto se encuentra en desarrollo. La arquitectura, las integraciones y la interfaz web se irán incorporando progresivamente en próximas versiones.**
+## 🇪🇸 Estado actual del desarrollo
 
 ---
 
-## 🇬🇧 A New Direction
+VenomStrike está evolucionando hacia una **plataforma local de análisis e investigación de malware**, inspirada en el modelo de organización de MalwareBazaar, que permitirá a los usuarios construir y gestionar su propio repositorio privado de muestras mediante una interfaz web unificada.
 
-<img width="787" height="651" alt="Screenshot_20261209_124720" src="https://github.com/user-attachments/assets/be19efad-d5bf-4293-aa62-4d878d512aa3" />
+Actualmente, el desarrollo está centrado en el análisis de archivos Portable Executable (PE) de Windows.
+
+### Funcionalidades implementadas
+
+- **Gestión de muestras:** Validación de archivos PE, cálculo de hashes MD5, SHA-256 y SHA-512, y gestión de muestras duplicadas.
+- **Análisis estático:** Integración de Hextopsy mediante Binwalk, PECheck, PEframe, FLOSS, ExifTool y Strings.
+- **Integración de YARA:** Identificación de muestras mediante reglas personalizadas y una colección de 121 reglas procedentes de CAPE Sandbox.
+- **Análisis dinámico:** Integración de CAPE Sandbox mediante su API REST, con gestión automatizada de servicios, autorización mediante Polkit y limpieza de datos previa confirmación del usuario.
+- **Cola persistente de análisis:** Procesamiento secuencial de múltiples muestras y recuperación de tareas pendientes tras reiniciar la aplicación.
+- **Recuperación de análisis parciales:** Reutilización de informes existentes y reejecución de herramientas cuyos análisis no se hayan completado.
+- **Interfaz web:** Entorno web local para enviar muestras, consultar la cola de análisis y visualizar los resultados preliminares.
+
+### Próximas incorporaciones
+
+- Integración de ClamAV y Speakeasy.
+- Almacenamiento permanente de muestras en archivos ZIP protegidos por contraseña.
+- Repositorio local con buscador, etiquetas, filtros y paginación.
+- Fichas individuales con información detallada de cada muestra.
+- Visualización de informes directamente desde la interfaz web.
+- Diseño definitivo de la interfaz web.
+- Instalador automatizado y pruebas de compatibilidad y seguridad.
+
+### Objetivo del proyecto
+
+VenomStrike pretende proporcionar un entorno modular, extensible y de funcionamiento local que permita centralizar el análisis, la identificación, el almacenamiento y el estudio de malware, manteniendo el control de las muestras y sus informes en manos del usuario.
+
+**VenomStrike se encuentra actualmente en desarrollo activo. Las funcionalidades implementadas están sujetas a cambios, mejoras y pruebas antes de su primera versión estable.**
 
 ---
 
-VenomStrike is evolving from a static malware scanning tool into a **locally hosted malware analysis platform**, designed to centralize sample management, analysis orchestration, and reporting through a unified web interface.
+## 🇬🇧 Current Development Status
 
-The upcoming development will introduce a central core responsible for receiving malware samples, calculating and managing cryptographic hashes, preventing duplicate submissions, coordinating analysis tools, and providing communication between the analysis components and the web interface.
+VenomStrike is evolving into a **locally hosted malware analysis and research platform**, inspired by MalwareBazaar's organizational model, allowing users to build and manage their own private malware repository through a unified web interface.
 
-### Planned Features
+Development is currently focused on Windows Portable Executable (PE) files.
 
-- **Centralized Sample Management:** Each unique malware sample will have its own record, identified primarily by its SHA-256 hash, with SHA-512 and MD5 retained as additional identifiers.
-- **Static Analysis:** Integration of Hextopsy tools, including Binwalk, PECheck, PEframe, FLOSS, ExifTool, and Strings.
-- **YARA Integration:** Automatic YARA rule generation and sample identification using a dedicated rule collection.
-- **Antivirus Detection:** ClamAV integration to identify known threats and retrieve available detection signatures.
-- **Dynamic Analysis:** CAPE Sandbox integration to execute samples in an isolated virtual environment and retrieve behavioral analysis results.
-- **Unified Web Interface:** A local web interface to browse samples, inspect analysis results, visualize behavioral information, and access generated reports and extracted artifacts.
-- **Centralized Reporting:** Static and dynamic analysis results will be associated with their corresponding sample records, providing a unified view of each sample.
+### Implemented Features
 
-### Architecture
+- **Sample Management:** PE file validation, MD5, SHA-256 and SHA-512 hash calculation, and duplicate sample management.
+- **Static Analysis:** Hextopsy integration through Binwalk, PECheck, PEframe, FLOSS, ExifTool and Strings.
+- **YARA Integration:** Sample identification using custom rules and a collection of 121 rules originating from CAPE Sandbox.
+- **Dynamic Analysis:** CAPE Sandbox integration through its REST API, featuring automated service management, Polkit authorization, and data cleanup upon explicit user confirmation.
+- **Persistent Analysis Queue:** Sequential processing of multiple samples and recovery of pending tasks after restarting the application.
+- **Partial Analysis Recovery:** Reuse of existing reports and re-execution of tools whose analyses have not been completed.
+- **Web Interface:** A local web environment for submitting samples, monitoring the analysis queue, and viewing preliminary results.
 
-VenomStrike will act as the central component of the platform. Rather than replacing existing analysis tools, it will coordinate them, collect their results, organize their output, and expose the information through its own local API.
+### Upcoming Features
 
-CAPE Sandbox will provide dynamic analysis capabilities, while Hextopsy and the integrated YARA and ClamAV components will contribute static analysis and detection capabilities.
+- ClamAV and Speakeasy integration.
+- Permanent sample storage in password-protected ZIP archives.
+- Local repository with search capabilities, tags, filters, and pagination.
+- Individual sample pages containing detailed analysis information.
+- Direct report visualization through the web interface.
+- Final web interface design.
+- Automated installer, compatibility testing, and security testing.
 
-The main objective is to build a modular, extensible, and locally operated malware analysis environment where each unique sample is stored and analyzed only once, keeping its hashes, detection information, reports, and extracted artifacts organized in a single place.
+### Project Objective
 
-**This is an ongoing development direction. The architecture, integrations, and web interface will be introduced progressively in upcoming releases.**
+VenomStrike aims to provide a modular, extensible, and locally operated environment that centralizes malware analysis, identification, storage, and research while allowing users to retain control over their samples and analysis reports.
+
+**VenomStrike is currently under active development. Implemented features are subject to changes, improvements, and testing before the first stable release.**
