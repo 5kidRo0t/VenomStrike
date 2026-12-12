@@ -466,6 +466,7 @@ def analyze_sample(sample_path, use_cape=False):
             raise ValueError("Stored sample metadata does not match both hashes.")
         metadata.update(previous)
     metadata["pe"] = pe_info
+    register_hashes(sha256_hash, sha512_hash)
     if metadata.get("cape_status") == "reported" and not (output_dir / "cape.json").is_file():
         metadata["cape_status"] = "pending"
         metadata.pop("cape_summary", None)
@@ -496,9 +497,6 @@ def analyze_sample(sample_path, use_cape=False):
             metadata["static_status"] = "failed"
             write_json_report(metadata_path, metadata)
             raise
-
-    if metadata.get("static_status") == "completed":
-        register_hashes(sha256_hash, sha512_hash)
 
     if not use_cape or metadata.get("cape_status") == "reported":
         write_json_report(metadata_path, metadata)
