@@ -1,157 +1,72 @@
-
+# SPDX-License-Identifier: GPL-3.0-or-later
 import os
-import shutil
-import socket
+import select
 import subprocess
 import time
+from contextlib import contextmanager
+from .cape_api import check_connection, CapeAPIError
 
-
-SERVICES = (
-    "cape.service",
-    "cape-web.service",
-    "cape-processor.service",
-    "cape-rooter.service"
-)
-
-CAPE_HOST = "127.0.0.1"
-CAPE_PORT = 8000
-START_TIMEOUT = 120
-
+HELPER = '/usr/local/libexec/venomstrike/cape-supervisor'
 
 class CapeManagerError(Exception):
     pass
 
-
-def get_systemctl():
-    systemctl = shutil.which("systemctl")
-
-    if systemctl is None:
-        raise CapeManagerError("systemctl is not available.")
-
-    return systemctl
-
-
-def get_sudo():
-    sudo = shutil.which("sudo")
-
-    if sudo is None:
-        raise CapeManagerError("sudo is not available.")
-
-    return sudo
-
-
-def authenticate_user():
+@contextmanager
+def cape_session():
     if os.geteuid() == 0:
-        return
-
-    sudo = get_sudo()
-
-    print("[CAPE] Administrative authentication required.")
-
-    result = subprocess.run([sudo, "-v"])
-
-    if result.returncode != 0:
-        raise CapeManagerError(
-            "Administrative authentication failed."
-        )
-
-
-def run_systemctl(action):
-    systemctl = get_systemctl()
-
-    if os.geteuid() == 0:
-        command = [systemctl, action, *SERVICES]
-    else:
-        command = [
-            get_sudo(),
-            "-n",
-            systemctl,
-            action,
-            *SERVICES
-        ]
-
-    result = subprocess.run(command)
-
-    if result.returncode != 0:
-        raise CapeManagerError(
-            f"Failed to {action} CAPE services."
-        )
-
-
-def check_services_stopped():
-    systemctl = get_systemctl()
-
-    active_services = []
-
-    for service in SERVICES:
-        result = subprocess.run(
-            [systemctl, "is-active", service],
-            capture_output=True,
-            text=True
-        )
-
-        if result.stdout.strip() == "active":
-            active_services.append(service)
-
-    if active_services:
-        names = ", ".join(active_services)
-
-        raise CapeManagerError(
-            f"Some CAPE services are already active: {names}. "
-            "Stop them before starting VenomStrike."
-        )
-
-
-def wait_for_cape(timeout=START_TIMEOUT):
-    start_time = time.monotonic()
-
-    while time.monotonic() - start_time < timeout:
+        raise CapeManagerError('Run VenomStrike as a normal user.')
+    if not os.path.isfile(HELPER):
+        raise CapeManagerError('Install the CAPE supervisor first (see INSTALL.txt).')
+    terminal = None
+    try:
+        if os.environ.get('VENOMSTRIKE_AUTH') == 'terminal':
+            terminal = open('/dev/tty', 'wb', buffering=0)
+            command = ['/usr/bin/sudo', '--', HELPER]
+        else:
+            command = ['/usr/bin/pkexec', '--disable-internal-agent', HELPER]
+        process = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=terminal,
+                                   close_fds=True, bufsize=0)
         try:
-            with socket.create_connection(
-                (CAPE_HOST, CAPE_PORT),
-                timeout=2
-            ):
-                return True
-
-        except OSError:
-            time.sleep(1)
-
-    return False
-
-
-def start_cape_session():
-    authenticate_user()
-    check_services_stopped()
-
-    print("[CAPE] Starting services...")
-
-    run_systemctl("start")
-
-    if not wait_for_cape():
-        print("[CAPE][ERROR] Web interface did not become available.")
-
-        try:
-            run_systemctl("stop")
-        except CapeManagerError:
-            pass
-
-        raise CapeManagerError(
-            "CAPE failed to become available on port 8000."
-        )
-
-    print("[CAPE] Services started successfully.")
-    print("[CAPE] Web interface: http://127.0.0.1:8000/")
-
-
-def stop_cape_session():
-    if os.geteuid() != 0:
-        # Invalidate the previous sudo authentication.
-        subprocess.run([get_sudo(), "-k"])
-
-    authenticate_user()
-
-    print("[CAPE] Stopping services...")
-
-    run_systemctl("stop")
-
-    print("[CAPE] Services stopped successfully.")
+            deadline = time.monotonic() + 300
+            line = bytearray()
+            while time.monotonic() < deadline:
+                if not select.select([process.stdout], [], [], 1)[0]:
+                    continue
+                byte = process.stdout.read(1)
+                if not byte:
+                    break
+                line.extend(byte)
+                if byte == b'\n' or len(line) > 128:
+                    break
+            if bytes(line).strip() != b'CAPE_READY':
+                raise CapeManagerError('CAPE authorization or startup failed. Check the terminal and Polkit agent. Existing services are not taken over.')
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                try:
+                    if check_connection():
+                        break
+                except CapeAPIError:
+                    pass
+                time.sleep(1)
+            else:
+                raise CapeManagerError('CAPE API did not become ready.')
+            def request_cleanup():
+                process.stdin.write(b"CLEAN_AFTER_SAVE\n")
+                process.stdin.flush()
+            yield request_cleanup
+        finally:
+            process.stdin.close()
+            try:
+                code = process.wait(timeout=600)
+                if code and bytes(line).strip() == b'CAPE_READY':
+                    raise CapeManagerError('CAPE cleanup failed; verify service status.')
+            except subprocess.TimeoutExpired as error:
+                raise CapeManagerError('CAPE cleanup not confirmed; verify service status.') from error
+            finally:
+                process.stdout.close()
+    except OSError as error:
+        raise CapeManagerError(f'CAPE authorization unavailable: {error}') from error
+    finally:
+        if terminal is not None:
+            terminal.close()

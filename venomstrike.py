@@ -23,7 +23,7 @@ import shutil
 import tempfile
 import time
 import signal
-import socket
+import secrets
 from pathlib import Path
 from flask import Flask, render_template, request
 from werkzeug.utils import secure_filename
@@ -39,109 +39,7 @@ from modules.cape_api import (
 from modules.cape_parser import process_report, CapeParserError
 
 
-CAPE_SERVICES = (
-    "cape.service",
-    "cape-web.service",
-    "cape-processor.service",
-    "cape-rooter.service"
-)
-
-CAPE_HOST = "127.0.0.1"
-CAPE_PORT = 8000
-CAPE_START_TIMEOUT = 120
-
-
-class CapeManagerError(Exception):
-    """Raised when CAPE cannot be managed by VenomStrike."""
-
-
-def get_systemctl():
-    systemctl = shutil.which("systemctl")
-    if systemctl is None:
-        raise CapeManagerError("systemctl is not available.")
-    return systemctl
-
-
-def get_sudo():
-    sudo = shutil.which("sudo")
-    if sudo is None:
-        raise CapeManagerError("sudo is not available.")
-    return sudo
-
-
-def authenticate_user():
-    if os.geteuid() == 0:
-        return
-
-    print("[CAPE] Administrative authentication required.")
-
-    try:
-        result = subprocess.run([get_sudo(), "-v"])
-    except OSError as error:
-        raise CapeManagerError(f"Could not run sudo: {error}") from error
-
-    if result.returncode != 0:
-        raise CapeManagerError("Administrative authentication failed.")
-
-
-def run_systemctl(action):
-    systemctl = get_systemctl()
-
-    if os.geteuid() == 0:
-        command = [systemctl, action, *CAPE_SERVICES]
-    else:
-        command = [get_sudo(), "-n", systemctl, action, *CAPE_SERVICES]
-
-    try:
-        result = subprocess.run(command)
-    except OSError as error:
-        raise CapeManagerError(
-            f"Could not execute systemctl {action}: {error}"
-        ) from error
-
-    if result.returncode != 0:
-        raise CapeManagerError(f"Failed to {action} CAPE services.")
-
-
-def get_active_cape_services():
-    systemctl = get_systemctl()
-    active_services = []
-
-    for service in CAPE_SERVICES:
-        try:
-            result = subprocess.run(
-                [systemctl, "is-active", service],
-                capture_output=True,
-                text=True
-            )
-        except OSError as error:
-            raise CapeManagerError(
-                f"Could not check {service}: {error}"
-            ) from error
-
-        if result.stdout.strip() == "active":
-            active_services.append(service)
-
-    return active_services
-
-
-def is_cape_available():
-    try:
-        with socket.create_connection((CAPE_HOST, CAPE_PORT), timeout=2):
-            return True
-    except OSError:
-        return False
-
-
-def wait_for_cape(timeout=CAPE_START_TIMEOUT):
-    start_time = time.monotonic()
-
-    while time.monotonic() - start_time < timeout:
-        if is_cape_available():
-            return True
-        time.sleep(1)
-
-    return False
+from modules.cape_manager import cape_session, CapeManagerError
 
 
 def stop_previous_flask():
@@ -195,43 +93,6 @@ def stop_previous_flask():
     raise CapeManagerError("Port 8080 did not become available.")
 
 
-def start_cape_session():
-    authenticate_user()
-    stop_previous_flask()
-    print("[CAPE] Stopping previous services...")
-    run_systemctl("stop")
-    if is_cape_available():
-        raise CapeManagerError("Port 8000 remains occupied after stopping CAPE.")
-
-    print("[CAPE] Starting services...")
-    try:
-        run_systemctl("start")
-        if not wait_for_cape():
-            raise CapeManagerError("CAPE failed to become available on port 8000.")
-    except (CapeManagerError, KeyboardInterrupt):
-        try:
-            run_systemctl("stop")
-        except CapeManagerError as error:
-            print(f"[CAPE][ERROR] Startup rollback failed: {error}", file=sys.stderr)
-        raise
-
-    print("[CAPE] Services started successfully.")
-    print("[CAPE] Web interface: http://127.0.0.1:8000/")
-    return True
-
-
-def stop_cape_session():
-    if os.geteuid() != 0:
-        # Request fresh authentication for the shutdown operation.
-        # sudo -k invalidates the cached sudo timestamp for this user.
-        subprocess.run([get_sudo(), "-k"])
-
-    authenticate_user()
-    print("[CAPE] Stopping services...")
-    run_systemctl("stop")
-    print("[CAPE] Services stopped successfully.")
-
-
 script = Path(__file__).resolve().parent
 
 hashes_dir = script / "Hashes"
@@ -250,6 +111,12 @@ MAX_SAMPLE_SIZE = 100 * 1024 * 1024
 app.config["MAX_CONTENT_LENGTH"] = MAX_SAMPLE_SIZE + 1024 * 1024
 
 analysis_lock = Lock()
+csrf_token = secrets.token_urlsafe(32)
+
+@app.context_processor
+def inject_token():
+    return {"csrf_token": csrf_token}
+
 
 
 TOOLS = {
@@ -520,7 +387,14 @@ def write_json_report(path, data):
     try:
         with temporary.open("w", encoding="utf-8") as file:
             json.dump(data, file, indent=2, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
         temporary.replace(path)
+        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -536,7 +410,7 @@ def collect_cape_report(task_id, output_dir, sha256_hash):
     return report_path
 
 
-def analyze_sample(sample_path):
+def analyze_sample(sample_path, use_cape=False):
     sample = Path(sample_path).resolve()
     if not sample.is_file():
         raise FileNotFoundError("Sample file not found.")
@@ -550,48 +424,69 @@ def analyze_sample(sample_path):
         "filename": sample.name, "size": sample.stat().st_size,
         "static_status": "pending", "cape_status": "pending", "cape_task_id": None
     }
-    if is_sample_registered(sha256_hash, sha512_hash) and metadata_path.is_file():
+    if metadata_path.is_file():
         with metadata_path.open(encoding="utf-8") as file:
             previous = json.load(file)
-        if (previous.get("static_status") == "completed"
-                and previous.get("cape_status") == "reported"
-                and (output_dir / "cape.json").is_file()):
-            previous["cape_summary"] = process_report(output_dir / "cape.json", output_dir)
-            return previous
+        if previous.get("sha256") == sha256_hash:
+            metadata.update(previous)
+    if metadata.get("cape_status") == "reported" and not (output_dir / "cape.json").is_file():
+        metadata["cape_status"] = "pending"
+        metadata.pop("cape_summary", None)
+    if metadata.get("cape_status") != "reported" and not use_cape:
+        metadata["cape_status"] = "not_requested"
+    if metadata.get("static_status") == "completed" and not all((output_dir / name).is_file() for name in (*REPORTS.values(), "yara.txt")):
+        metadata["static_status"] = "pending"
 
     write_json_report(metadata_path, metadata)
-    try:
-        results = analyze_with_hextopsy(sample, output_dir)
-        matches, status = scan_with_yara_binary(yara_rules_folder, sample)
-        save_yara_report(output_dir, matches, status)
-        metadata["hextopsy"] = results
-        metadata["yara_status"] = status
-        metadata["yara_matches"] = matches or []
-        metadata["static_status"] = ("completed" if len(results) == len(TOOLS)
-            and all(value == "COMPLETED" for value in results.values())
-            and status == "COMPLETED" else "partial")
-        if metadata["static_status"] == "completed":
-            register_hashes(sha256_hash, sha512_hash)
-    except Exception:
-        metadata["static_status"] = "failed"
+    if metadata.get("static_status") != "completed":
+        try:
+            results = analyze_with_hextopsy(sample, output_dir)
+            matches, status = scan_with_yara_binary(yara_rules_folder, sample)
+            save_yara_report(output_dir, matches, status)
+            metadata["hextopsy"] = results
+            metadata["yara_status"] = status
+            metadata["yara_matches"] = matches or []
+            metadata["static_status"] = ("completed" if len(results) == len(TOOLS)
+                and all(value == "COMPLETED" for value in results.values())
+                and status == "COMPLETED" else "partial")
+            if metadata["static_status"] == "completed":
+                register_hashes(sha256_hash, sha512_hash)
+        except Exception:
+            metadata["static_status"] = "failed"
+            write_json_report(metadata_path, metadata)
+            raise
+
+    if not use_cape or metadata.get("cape_status") == "reported":
         write_json_report(metadata_path, metadata)
-        raise
+        return metadata
 
     try:
-        task_id = find_existing_analysis(sha256_hash)
-        metadata["cape_task_id"] = task_id
-        if task_id is None:
-            print("[CAPE] Submitting file to local sandbox...")
-            task_id = submit_to_cape(sample)
+        with cape_session() as request_cleanup:
+            task_id = find_existing_analysis(sha256_hash)
             metadata["cape_task_id"] = task_id
-            metadata["cape_status"] = "submitted"
+            if task_id is None:
+                print("[CAPE] Submitting file to local sandbox...")
+                task_id = submit_to_cape(sample)
+                metadata["cape_task_id"] = task_id
+                metadata["cape_status"] = "submitted"
+                write_json_report(metadata_path, metadata)
+                wait_for_analysis(task_id)
+            report_path = collect_cape_report(task_id, output_dir, sha256_hash)
+            metadata["cape_summary"] = process_report(report_path, output_dir)
+            metadata["cape_status"] = "reported"
+            metadata.pop("cape_error", None)
+            metadata["cape_cleanup_status"] = "pending"
             write_json_report(metadata_path, metadata)
-            wait_for_analysis(task_id)
-        report_path = collect_cape_report(task_id, output_dir, sha256_hash)
-        metadata["cape_summary"] = process_report(report_path, output_dir)
-        metadata["cape_status"] = "reported"
-    except (CapeAPIError, CapeParserError, OSError) as error:
-        metadata["cape_status"] = "failed"
+            with metadata_path.open(encoding="utf-8") as file:
+                if json.load(file) != metadata:
+                    raise OSError("Saved metadata verification failed")
+            request_cleanup()
+        metadata["cape_cleanup_status"] = "completed"
+    except (CapeAPIError, CapeParserError, CapeManagerError, OSError) as error:
+        if metadata.get("cape_cleanup_status") == "pending":
+            metadata["cape_cleanup_status"] = "failed_or_unconfirmed"
+        else:
+            metadata["cape_status"] = "failed"
         metadata["cape_error"] = str(error)
         print(f"[CAPE][ERROR] {error}", file=sys.stderr)
     finally:
@@ -607,6 +502,13 @@ def index():
 
 @app.route("/submit", methods=["POST"])
 def submit_sample():
+    if os.geteuid() == 0 or request.host != "127.0.0.1:8080" or not secrets.compare_digest(request.form.get("csrf_token", ""), csrf_token):
+        return "Forbidden", 403
+    mode = request.form.get("mode", "static")
+    if mode not in ("static", "cape"):
+        return "Invalid analysis mode", 400
+    if mode == "cape" and request.form.get("cape_cleanup_consent") != "accepted":
+        return "Explicit consent to complete CAPE data deletion is required.", 400
     uploaded_file = request.files.get("sample")
 
     if uploaded_file is None or not uploaded_file.filename:
@@ -656,7 +558,7 @@ def submit_sample():
             print(f"[VenomStrike] SHA256: {sha256_hash}")
             print("[VenomStrike] Starting static analysis...")
 
-            result = analyze_sample(sample_path)
+            result = analyze_sample(sample_path, use_cape=(mode == "cape"))
 
             if not result:
                 print("[VenomStrike] Duplicate sample detected.")
@@ -709,75 +611,16 @@ def handle_shutdown_signal(signum, frame):
 
 
 def main():
-    cape_started = False
-    shutdown_failed = False
-
+    if os.geteuid() == 0:
+        print("[ERROR] Run VenomStrike without sudo.", file=sys.stderr)
+        return 1
     signal.signal(signal.SIGTERM, handle_shutdown_signal)
-
     try:
-        print("[VenomStrike] Initializing...")
-
-        cape_started = start_cape_session()
-
-        print("[CAPE] Checking REST API connection...")
-
-        if not check_connection():
-            raise CapeAPIError("CAPE REST API is not available.")
-
-        print("[CAPE] REST API connected successfully.")
-
-        print("[VenomStrike] Starting Flask server...")
-        print("[VenomStrike] Interface: http://127.0.0.1:8080/")
-
-        app.run(
-            host="127.0.0.1",
-            port=8080,
-            debug=False,
-            use_reloader=False,
-            threaded=True
-        )
-
-    except (CapeManagerError, CapeAPIError) as error:
-        print(f"[CAPE][ERROR] {error}", file=sys.stderr)
-        return 1
-
-    except SystemExit as error:
-        print(
-            f"[VenomStrike][ERROR] Flask exited: {error.code}",
-            file=sys.stderr
-        )
-        return 1
-
+        print("[VenomStrike] http://127.0.0.1:8080/ (CAPE on demand)")
+        app.run(host="127.0.0.1", port=8080, debug=False,
+                use_reloader=False, threaded=True)
     except KeyboardInterrupt:
-        print("\n[VenomStrike] Shutdown requested.")
-
-    except (OSError, subprocess.CalledProcessError) as error:
-        print(
-            f"[VenomStrike][ERROR] {error}",
-            file=sys.stderr
-        )
-        return 1
-
-    finally:
-        if cape_started:
-            try:
-                stop_cape_session()
-            except CapeManagerError as error:
-                shutdown_failed = True
-                print(
-                    f"[CAPE][ERROR] Failed to stop CAPE: {error}",
-                    file=sys.stderr
-                )
-
-    if shutdown_failed:
-        print(
-            "[VenomStrike][ERROR] Shutdown incomplete. "
-            "CAPE may still be running.",
-            file=sys.stderr
-        )
-        return 1
-
-    print("[VenomStrike] Shutdown complete.")
+        print("[VenomStrike] Shutdown requested.")
     return 0
 
 
