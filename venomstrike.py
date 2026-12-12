@@ -24,6 +24,8 @@ import tempfile
 import time
 import signal
 import secrets
+import pefile
+from datetime import datetime, timezone
 from pathlib import Path
 from flask import Flask, render_template, request
 from werkzeug.utils import secure_filename
@@ -39,7 +41,8 @@ from modules.cape_api import (
 from modules.cape_parser import process_report, CapeParserError
 
 
-from modules.cape_manager import cape_session, CapeManagerError
+from modules.cape_manager import cape_session, CapeManagerError, session
+from modules.queue_manager import AnalysisQueue
 
 
 def stop_previous_flask():
@@ -110,7 +113,7 @@ MAX_SAMPLE_SIZE = 100 * 1024 * 1024
 
 app.config["MAX_CONTENT_LENGTH"] = MAX_SAMPLE_SIZE + 1024 * 1024
 
-analysis_lock = Lock()
+analysis_queue = None
 csrf_token = secrets.token_urlsafe(32)
 
 @app.context_processor
@@ -165,13 +168,38 @@ def calculate_hashes(path):
     )
 
 
-def is_sample_registered(sha256_hash, sha512_hash):
-    for hash_file, digest in ((sha256_file, sha256_hash), (sha512_file, sha512_hash)):
-        if hash_file.is_file():
-            with hash_file.open(encoding="utf-8") as file:
-                if any(line.strip() == digest for line in file):
-                    return True
-    return False
+class InvalidPEError(ValueError):
+    pass
+
+
+def inspect_pe(sample):
+    try:
+        pe = pefile.PE(str(sample), fast_load=True)
+    except pefile.PEFormatError as error:
+        raise InvalidPEError("The submitted file is not a valid PE.") from error
+    try:
+        magic = pe.OPTIONAL_HEADER.Magic
+        if magic not in (0x10B, 0x20B):
+            raise InvalidPEError("Unsupported PE optional header.")
+        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+        machine = pe.FILE_HEADER.Machine
+        timestamp = pe.FILE_HEADER.TimeDateStamp
+        return {
+            "architecture": {0x14c: "x86", 0x8664: "x64", 0xaa64: "ARM64", 0x1c4: "ARM"}.get(machine, f"0x{machine:04x}"),
+            "format": "PE32+" if magic == 0x20B else "PE32",
+            "type": "DLL" if pe.is_dll() else "EXE" if pe.is_exe() else "PE",
+            "imphash": pe.get_imphash() or None,
+            "timestamp": timestamp,
+            "timestamp_utc": datetime.fromtimestamp(timestamp, timezone.utc).isoformat(),
+            "sections": [{"name": section.Name.rstrip(b"\0").decode("ascii", errors="replace"),
+                          "virtual_address": section.VirtualAddress,
+                          "virtual_size": section.Misc_VirtualSize,
+                          "raw_size": section.SizeOfRawData,
+                          "entropy": round(section.get_entropy(), 4)} for section in pe.sections],
+            "warnings": pe.get_warnings(),
+        }
+    finally:
+        pe.close()
 
 
 def register_hashes(sha256_hash, sha512_hash):
@@ -208,15 +236,17 @@ def stop_process(process):
         pass
 
 
-def analyze_with_hextopsy(sample, output_dir):
+def analyze_with_hextopsy(sample, output_dir, previous=None):
     available = [
         tool for tool, command in TOOLS.items()
         if shutil.which(command[0])
     ]
 
-    results = {}
+    results = dict(previous or {})
 
     for tool in available:
+        if results.get(tool) == "COMPLETED" and (output_dir / REPORTS[tool]).is_file():
+            continue
         output_file = output_dir / REPORTS[tool]
 
         timeout = LIMITS[tool]["timeout"]
@@ -333,6 +363,7 @@ def scan_with_yara_binary(yara_rules_folder, target_file):
         return None, "RULES_FOLDER_NOT_FOUND"
 
     matches = []
+    failed = False
 
     for rule_file in yara_rules_folder.iterdir():
         if rule_file.suffix.lower() not in (".yara", ".yar"):
@@ -354,18 +385,21 @@ def scan_with_yara_binary(yara_rules_folder, target_file):
             if result.returncode == 0 and result.stdout.strip():
                 matches.append(result.stdout.strip())
 
-            elif result.returncode not in (0, 1):
+            elif result.returncode != 0:
+                failed = True
                 matches.append(
                     f"ERROR [{rule_file.name}]: {result.stderr.strip()}"
                 )
 
         except subprocess.TimeoutExpired:
+            failed = True
             matches.append(f"TIMEOUT [{rule_file.name}]")
 
         except OSError as error:
+            failed = True
             matches.append(f"ERROR [{rule_file.name}]: {error}")
 
-    return matches, "COMPLETED"
+    return matches, "PARTIAL" if failed else "COMPLETED"
 
 
 def save_yara_report(output_dir, matches, status):
@@ -415,6 +449,7 @@ def analyze_sample(sample_path, use_cape=False):
     if not sample.is_file():
         raise FileNotFoundError("Sample file not found.")
 
+    pe_info = inspect_pe(sample)
     sha256_hash, sha512_hash, md5_hash = calculate_hashes(sample)
     output_dir = malware_info / sha256_hash
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -427,8 +462,10 @@ def analyze_sample(sample_path, use_cape=False):
     if metadata_path.is_file():
         with metadata_path.open(encoding="utf-8") as file:
             previous = json.load(file)
-        if previous.get("sha256") == sha256_hash:
-            metadata.update(previous)
+        if not isinstance(previous, dict) or previous.get("sha256") != sha256_hash or previous.get("sha512") != sha512_hash:
+            raise ValueError("Stored sample metadata does not match both hashes.")
+        metadata.update(previous)
+    metadata["pe"] = pe_info
     if metadata.get("cape_status") == "reported" and not (output_dir / "cape.json").is_file():
         metadata["cape_status"] = "pending"
         metadata.pop("cape_summary", None)
@@ -437,24 +474,31 @@ def analyze_sample(sample_path, use_cape=False):
     if metadata.get("static_status") == "completed" and not all((output_dir / name).is_file() for name in (*REPORTS.values(), "yara.txt")):
         metadata["static_status"] = "pending"
 
+    if use_cape and metadata.get("cape_status") != "reported":
+        session.authorize()
     write_json_report(metadata_path, metadata)
     if metadata.get("static_status") != "completed":
         try:
-            results = analyze_with_hextopsy(sample, output_dir)
-            matches, status = scan_with_yara_binary(yara_rules_folder, sample)
-            save_yara_report(output_dir, matches, status)
+            results = analyze_with_hextopsy(sample, output_dir, metadata.get("hextopsy"))
+            if metadata.get("yara_status") == "COMPLETED" and (output_dir / "yara.txt").is_file():
+                matches, status = metadata.get("yara_matches", []), "COMPLETED"
+            else:
+                matches, status = scan_with_yara_binary(yara_rules_folder, sample)
+                save_yara_report(output_dir, matches, status)
             metadata["hextopsy"] = results
             metadata["yara_status"] = status
             metadata["yara_matches"] = matches or []
             metadata["static_status"] = ("completed" if len(results) == len(TOOLS)
                 and all(value == "COMPLETED" for value in results.values())
                 and status == "COMPLETED" else "partial")
-            if metadata["static_status"] == "completed":
-                register_hashes(sha256_hash, sha512_hash)
+            write_json_report(metadata_path, metadata)
         except Exception:
             metadata["static_status"] = "failed"
             write_json_report(metadata_path, metadata)
             raise
+
+    if metadata.get("static_status") == "completed":
+        register_hashes(sha256_hash, sha512_hash)
 
     if not use_cape or metadata.get("cape_status") == "reported":
         write_json_report(metadata_path, metadata)
@@ -497,7 +541,15 @@ def analyze_sample(sample_path, use_cape=False):
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    jobs = analysis_queue.jobs() if analysis_queue else []
+    result = None
+    selected = request.args.get("job")
+    for job in jobs:
+        if job["id"] == selected and job["sha256"]:
+            path = malware_info / job["sha256"] / "metadata.json"
+            if path.is_file():
+                result = json.loads(path.read_text(encoding="utf-8"))
+    return render_template("index.html", jobs=jobs, result=result)
 
 
 @app.route("/submit", methods=["POST"])
@@ -521,12 +573,6 @@ def submit_sample():
 
     if not filename:
         filename = "sample.bin"
-
-    if not analysis_lock.acquire(blocking=False):
-        return render_template(
-            "index.html",
-            message="Another analysis is currently running."
-        ), 409
 
     try:
         with tempfile.TemporaryDirectory(
@@ -553,29 +599,13 @@ def submit_sample():
 
             print(f"[VenomStrike] Sample received: {filename}")
 
-            sha256_hash, _, _ = calculate_hashes(sample_path)
+            inspect_pe(sample_path)
+            job = analysis_queue.enqueue(sample_path, filename, mode)
+            from flask import redirect, url_for
+            return redirect(url_for("index", job=job), code=303)
 
-            print(f"[VenomStrike] SHA256: {sha256_hash}")
-            print("[VenomStrike] Starting static analysis...")
-
-            result = analyze_sample(sample_path, use_cape=(mode == "cape"))
-
-            if not result:
-                print("[VenomStrike] Duplicate sample detected.")
-
-                return render_template(
-                    "index.html",
-                    message=f"Sample already registered: {sha256_hash}"
-                )
-
-            print(f"[VenomStrike] Static: {result['static_status']}; CAPE: {result['cape_status']}")
-
-            return render_template(
-                "index.html",
-                result=result,
-                message=(f"Static: {result['static_status']}. "
-                         f"CAPE: {result['cape_status']}. SHA256: {sha256_hash}")
-            )
+    except InvalidPEError as error:
+        return render_template("index.html", message=str(error)), 400
 
     except Exception as error:
         print(
@@ -588,8 +618,6 @@ def submit_sample():
             message="Analysis failed. Check the terminal for details."
         ), 500
 
-    finally:
-        analysis_lock.release()
 
 
 @app.errorhandler(413)
@@ -611,16 +639,25 @@ def handle_shutdown_signal(signum, frame):
 
 
 def main():
+    global analysis_queue
     if os.geteuid() == 0:
         print("[ERROR] Run VenomStrike without sudo.", file=sys.stderr)
         return 1
+    os.umask(0o077)
+    analysis_queue = AnalysisQueue(script / "Queue", analyze_sample)
     signal.signal(signal.SIGTERM, handle_shutdown_signal)
     try:
         print("[VenomStrike] http://127.0.0.1:8080/ (CAPE on demand)")
         app.run(host="127.0.0.1", port=8080, debug=False,
                 use_reloader=False, threaded=True)
     except KeyboardInterrupt:
-        print("[VenomStrike] Shutdown requested.")
+        print("[VenomStrike] Shutdown requested. Waiting for current analysis...")
+    finally:
+        analysis_queue.close()
+        try:
+            session.close()
+        except CapeManagerError as error:
+            print(f"[CAPE] {error}", file=sys.stderr)
     return 0
 
 

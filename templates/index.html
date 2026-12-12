@@ -17,10 +17,11 @@ dialog{max-width:520px;background:#191e25;color:#e7ebef;border:1px solid #a52229
 <input type="hidden" name="cape_cleanup_consent" id="cape-consent" value="">
 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 <label for="mode">Analysis mode:</label><select id="mode" name="mode"><option value="static">Static analysis only</option><option value="cape">Static analysis + CAPE</option></select>
-<p id="cape-notice" hidden>CAPE requires administrative authorization through the system authentication dialog (Polkit), or the terminal if configured. CAPE will be stopped after analysis. No password is collected by this website.</p>
+<p id="cape-notice" hidden>CAPE requires administrative authorization through the system authentication dialog (Polkit), or the terminal if configured. Authorization is retained for this VenomStrike session. CAPE is stopped after each analysis. No password is collected by this website.</p>
 <label for="sample">Select a file for analysis:</label><input type="file" id="sample" name="sample" required><button type="submit">Submit for analysis</button>
 </form><dialog id="cleanup-dialog" aria-labelledby="cleanup-title"><h2 id="cleanup-title">CAPE Data Cleanup Warning</h2><p>After the required results have been successfully stored in VenomStrike, <strong>all existing CAPE Sandbox analysis data, including previous analyses, will be permanently deleted.</strong></p><p>This action cannot be undone. Do you wish to continue?</p><div class="dialog-actions"><button type="button" class="cancel" id="cleanup-cancel" autofocus>Cancel</button><button type="button" class="danger" id="cleanup-accept">Accept &amp; Continue</button></div></dialog><p class="muted" id="progress" role="status">Maximum sample size: 100 MB.</p></section>
 {% if message is defined and message %}<section role="status"><h2>Analysis status</h2><p>{{ message }}</p></section>{% endif %}
+<section><h2>Analysis queue</h2><p class="muted">One sample at a time. <a href="{{ request.full_path }}">Refresh status</a></p><table><thead><tr><th>Sample</th><th>Mode</th><th>Status</th><th>Details</th></tr></thead><tbody>{% for job in jobs|default([]) %}<tr><td>{{ job.filename }}</td><td>{{ job.mode }}</td><td>{{ job.status }}</td><td>{% if job.sha256 %}<a href="/?job={{ job.id }}">View report</a>{% endif %}{% if job.error %}<p class="error">{{ job.error }}</p>{% endif %}</td></tr>{% else %}<tr><td colspan="4">No queued samples.</td></tr>{% endfor %}</tbody></table></section>
 {% if result is defined and result %}
 {% set cape = result.get('cape_summary') or {} %}
 {% set fi = cape.get('file_information') or {} %}
@@ -45,5 +46,5 @@ mode.addEventListener('change',()=>{consent.value='';document.getElementById('ca
 document.getElementById('cleanup-cancel').addEventListener('click',()=>{consent.value='';dialog.close();});
 dialog.addEventListener('cancel',()=>{consent.value='';});
 document.getElementById('cleanup-accept').addEventListener('click',()=>{consent.value='accepted';dialog.close();form.requestSubmit();});
-form.addEventListener('submit',event=>{if(mode.value==='cape' && consent.value!=='accepted'){event.preventDefault();dialog.showModal();return;}form.querySelector('button').disabled=true;document.getElementById('progress').textContent=mode.value==='cape'?'Analysis requested. Authorize CAPE in the system authentication dialog when prompted.':'Static analysis requested. Waiting for results.';});
+form.addEventListener('submit',event=>{if(mode.value==='cape' && consent.value!=='accepted'){event.preventDefault();dialog.showModal();return;}form.querySelector('button').disabled=true;document.getElementById('progress').textContent=mode.value==='cape'?'Analysis requested. Authorize CAPE in the system authentication dialog when prompted.':'Static analysis requested. Adding to queue.';});
 </script></body></html>
