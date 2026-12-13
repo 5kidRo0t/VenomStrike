@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import os
+import hashlib
 import sqlite3
 import threading
 import uuid
@@ -9,10 +10,11 @@ from pathlib import Path
 from contextlib import closing
 
 class AnalysisQueue:
-    def __init__(self, root, analyze):
+    def __init__(self, root, analyze, verify_archive=None):
         self.root = Path(root)
         self.pending = self.root / 'pending'
         self.analyze = analyze
+        self.verify_archive = verify_archive
         self.stop = threading.Event()
         self.wake = threading.Event()
         self.guard = threading.Lock()
@@ -53,7 +55,9 @@ class AnalysisQueue:
                     os.fsync(out.fileno())
                 target.chmod(0o600)
                 with closing(self.connect()) as db, db:
-                    db.execute('INSERT INTO jobs(id,filename,mode,status) VALUES(?,?,?,?)', (job, filename, mode, 'pending'))
+                    with target.open('rb') as stream:
+                        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+                    db.execute('INSERT INTO jobs(id,filename,mode,status,sha256) VALUES(?,?,?,?,?)', (job, filename, mode, 'pending', digest))
             except Exception:
                 shutil.rmtree(folder)
                 raise
@@ -66,7 +70,7 @@ class AnalysisQueue:
 
     def run(self):
         while not self.stop.is_set():
-            with closing(self.connect()) as db, db:
+            with self.guard, closing(self.connect()) as db, db:
                 row = db.execute("SELECT * FROM jobs WHERE status='pending' ORDER BY seq LIMIT 1").fetchone()
                 if row:
                     db.execute("UPDATE jobs SET status='running' WHERE id=?", (row['id'],))
@@ -81,10 +85,26 @@ class AnalysisQueue:
                 status = 'completed' if complete else 'partial'
                 digest, error = result['sha256'], result.get('cape_error')
             except Exception as exc:
-                status, digest, error = 'failed', None, str(exc)
-            with closing(self.connect()) as db, db:
-                db.execute('UPDATE jobs SET status=?,sha256=?,error=? WHERE id=?', (status,digest,error,row['id']))
-            # Keep raw copies until permanent sample archive exists, including successful jobs.
+                status, digest, error = 'failed', row['sha256'], str(exc)
+            verified = False
+            if self.verify_archive is not None:
+                try:
+                    archived_digest = self.verify_archive(folder / row['filename'])
+                    if digest is not None and digest != archived_digest:
+                        raise ValueError('Queue archive digest mismatch')
+                    digest = archived_digest
+                    verified = True
+                except Exception as exc:
+                    status = 'failed'
+                    error = f'{error + "; " if error else ""}Archive verification failed: {exc}'
+            with self.guard:
+                if verified:
+                    try:
+                        shutil.rmtree(folder)
+                    except OSError as exc:
+                        error = f'{error + "; " if error else ""}Raw copy cleanup failed: {exc}'
+                with closing(self.connect()) as db, db:
+                    db.execute('UPDATE jobs SET status=?,sha256=?,error=? WHERE id=?', (status,digest,error,row['id']))
 
     def close(self):
         with self.guard:

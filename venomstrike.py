@@ -41,8 +41,14 @@ from modules.cape_api import (
 from modules.cape_parser import process_report, CapeParserError
 
 
-from modules.cape_manager import cape_session, CapeManagerError, session
+from modules.cape_manager import (cape_session, CapeManagerError, session,
+                                  check_cape_availability)
 from modules.queue_manager import AnalysisQueue
+from modules.archive_manager import archive_sample, verify_archive
+from modules.deletion_manager import delete_samples, DeletionConflict
+from flask import redirect, url_for
+from threading import RLock
+storage_lock = RLock()
 
 
 def stop_previous_flask():
@@ -118,7 +124,9 @@ csrf_token = secrets.token_urlsafe(32)
 
 @app.context_processor
 def inject_token():
-    return {"csrf_token": csrf_token}
+    available, reason = check_cape_availability()
+    return {"csrf_token": csrf_token, "cape_available": available,
+            "cape_availability_reason": reason}
 
 
 
@@ -452,7 +460,7 @@ def analyze_sample(sample_path, use_cape=False):
     pe_info = inspect_pe(sample)
     sha256_hash, sha512_hash, md5_hash = calculate_hashes(sample)
     output_dir = malware_info / sha256_hash
-    output_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = archive_sample(sample, malware_info, sha256_hash, sha512_hash)
     metadata_path = output_dir / "metadata.json"
     metadata = {
         "sha256": sha256_hash, "sha512": sha512_hash, "md5": md5_hash,
@@ -465,8 +473,8 @@ def analyze_sample(sample_path, use_cape=False):
         if not isinstance(previous, dict) or previous.get("sha256") != sha256_hash or previous.get("sha512") != sha512_hash:
             raise ValueError("Stored sample metadata does not match both hashes.")
         metadata.update(previous)
+    metadata["archive"] = {"filename": archive_path.name, "encryption": "AES-256", "status": "verified"}
     metadata["pe"] = pe_info
-    register_hashes(sha256_hash, sha512_hash)
     if metadata.get("cape_status") == "reported" and not (output_dir / "cape.json").is_file():
         metadata["cape_status"] = "pending"
         metadata.pop("cape_summary", None)
@@ -476,6 +484,7 @@ def analyze_sample(sample_path, use_cape=False):
         metadata["static_status"] = "pending"
 
     if use_cape and metadata.get("cape_status") != "reported":
+        write_json_report(metadata_path, metadata)
         session.authorize()
     write_json_report(metadata_path, metadata)
     if metadata.get("static_status") != "completed":
@@ -497,6 +506,10 @@ def analyze_sample(sample_path, use_cape=False):
             metadata["static_status"] = "failed"
             write_json_report(metadata_path, metadata)
             raise
+
+    if metadata.get("static_status") == "completed":
+        with storage_lock:
+            register_hashes(sha256_hash, sha512_hash)
 
     if not use_cape or metadata.get("cape_status") == "reported":
         write_json_report(metadata_path, metadata)
@@ -547,7 +560,26 @@ def index():
             path = malware_info / job["sha256"] / "metadata.json"
             if path.is_file():
                 result = json.loads(path.read_text(encoding="utf-8"))
-    return render_template("index.html", jobs=jobs, result=result)
+    return render_template("index.html", jobs=jobs, result=result, message=request.args.get("message"))
+
+
+@app.route("/delete", methods=["POST"])
+def delete_selected():
+    if os.geteuid() == 0 or request.host != "127.0.0.1:8080" or not secrets.compare_digest(request.form.get("csrf_token", ""), csrf_token):
+        return "Forbidden", 403
+    if request.form.get("confirmed") != "yes":
+        return "Confirmation required", 400
+    try:
+        with storage_lock:
+            count = delete_samples(analysis_queue, malware_info, sha256_file, sha512_file, request.form.getlist("sha256"))
+    except ValueError as exc:
+        return str(exc), 400
+    except DeletionConflict as exc:
+        return str(exc), 409
+    except (OSError, RuntimeError) as exc:
+        print(f"[DELETE] {exc}", file=sys.stderr)
+        return "Deletion incomplete. Check terminal and retry.", 500
+    return redirect(url_for("index", message=f"Deleted {count} sample(s)."), code=303)
 
 
 @app.route("/submit", methods=["POST"])
@@ -557,6 +589,11 @@ def submit_sample():
     mode = request.form.get("mode", "static")
     if mode not in ("static", "cape"):
         return "Invalid analysis mode", 400
+    if mode == "cape":
+        available, reason = check_cape_availability()
+        if not available:
+            return render_template("index.html", message=reason,
+                                   jobs=analysis_queue.jobs() if analysis_queue else []), 503
     if mode == "cape" and request.form.get("cape_cleanup_consent") != "accepted":
         return "Explicit consent to complete CAPE data deletion is required.", 400
     uploaded_file = request.files.get("sample")
@@ -636,13 +673,20 @@ def handle_shutdown_signal(signum, frame):
     raise KeyboardInterrupt
 
 
+def verify_queued_archive(sample):
+    sha256, sha512, _ = calculate_hashes(sample)
+    verify_archive(malware_info / sha256 / (sha256 + ".zip"),
+                   sha256, sha512, sample.stat().st_size)
+    return sha256
+
+
 def main():
     global analysis_queue
     if os.geteuid() == 0:
         print("[ERROR] Run VenomStrike without sudo.", file=sys.stderr)
         return 1
     os.umask(0o077)
-    analysis_queue = AnalysisQueue(script / "Queue", analyze_sample)
+    analysis_queue = AnalysisQueue(script / "Queue", analyze_sample, verify_queued_archive)
     signal.signal(signal.SIGTERM, handle_shutdown_signal)
     try:
         print("[VenomStrike] http://127.0.0.1:8080/ (CAPE on demand)")

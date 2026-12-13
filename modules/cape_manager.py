@@ -4,9 +4,42 @@ import select
 import subprocess
 import time
 from contextlib import contextmanager
+from pathlib import Path
+import shutil
 from .cape_api import check_connection, CapeAPIError
 
 HELPER = '/usr/local/libexec/venomstrike/cape-supervisor'
+
+CAPE_ROOT = Path('/opt/CAPEv2')
+CAPE_UNITS = ('cape.service', 'cape-web.service',
+              'cape-processor.service', 'cape-rooter.service')
+
+
+def check_cape_availability():
+    """Check local prerequisites without starting services or requesting privileges."""
+    try:
+        if not CAPE_ROOT.is_dir():
+            return False, 'CAPE Sandbox is not installed or accessible at /opt/CAPEv2.'
+        if not os.path.isfile(HELPER) or not os.access(HELPER, os.X_OK):
+            return False, 'The VenomStrike CAPE supervisor is missing or not executable.'
+        auth = '/usr/bin/sudo' if os.environ.get('VENOMSTRIKE_AUTH') == 'terminal' else '/usr/bin/pkexec'
+        if not os.path.isfile(auth) or not os.access(auth, os.X_OK):
+            return False, f'Authorization executable unavailable: {auth}.'
+        systemctl = shutil.which('systemctl')
+        if not systemctl:
+            return False, 'systemctl is unavailable.'
+        for unit in CAPE_UNITS:
+            result = subprocess.run(
+                [systemctl, 'show', '--property=LoadState', '--value', unit],
+                capture_output=True, text=True, timeout=3, check=False
+            )
+            if result.returncode != 0 or result.stdout.strip() != 'loaded':
+                return False, f'CAPE service unavailable: {unit}.'
+        return True, 'CAPE prerequisites detected. Services will start on demand.'
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, f'CAPE availability check failed: {error}'
+
+
 class CapeManagerError(Exception):
     pass
 
@@ -33,6 +66,9 @@ class CapeSession:
         if self.process is not None and self.process.poll() is None:
             return
         self.close()
+        available, reason = check_cape_availability()
+        if not available:
+            raise CapeManagerError(reason)
         if os.geteuid() == 0 or not os.path.isfile(HELPER):
             raise CapeManagerError('Run without root and install the updated supervisor.')
         terminal = None
