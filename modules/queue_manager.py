@@ -80,10 +80,12 @@ class AnalysisQueue:
                 continue
             folder = self.pending / row['id']
             try:
-                result = self.analyze(folder / row['filename'], use_cape=row['mode']=='cape')
-                complete = result['static_status']=='completed' and (row['mode']!='cape' or (result['cape_status']=='reported' and result.get('cape_cleanup_status')=='completed'))
+                result = self.analyze(folder / row['filename'], use_cape=row['mode'] in ('cape','full'), use_speakeasy=row['mode'] in ('speakeasy','full'))
+                complete = result['static_status']=='completed' and (row['mode'] not in ('cape','full') or (result['cape_status']=='reported' and result.get('cape_cleanup_status')=='completed'))
+                complete = complete and (row['mode'] not in ('speakeasy','full') or result.get('speakeasy_status') == 'reported')
                 status = 'completed' if complete else 'partial'
-                digest, error = result['sha256'], result.get('cape_error')
+                digest = result['sha256']
+                error = '; '.join(str(e) for e in (result.get('cape_error') if row['mode'] in ('cape','full') else None, result.get('speakeasy_error') if row['mode'] in ('speakeasy','full') else None) if e) or None
             except Exception as exc:
                 status, digest, error = 'failed', row['sha256'], str(exc)
             verified = False

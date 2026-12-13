@@ -45,6 +45,9 @@ from modules.cape_manager import (cape_session, CapeManagerError, session,
                                   check_cape_availability)
 from modules.queue_manager import AnalysisQueue
 from modules.archive_manager import archive_sample, verify_archive
+from modules.clamav_scanner import scan_clamav
+from modules.container_manager import check_speakeasy_availability
+from modules.speakeasy_scanner import scan_speakeasy
 from modules.deletion_manager import delete_samples, DeletionConflict
 from flask import redirect, url_for
 from threading import RLock
@@ -125,7 +128,9 @@ csrf_token = secrets.token_urlsafe(32)
 @app.context_processor
 def inject_token():
     available, reason = check_cape_availability()
-    return {"csrf_token": csrf_token, "cape_available": available,
+    emu_available, emu_reason = check_speakeasy_availability()
+    return {"speakeasy_available": emu_available, "speakeasy_reason": emu_reason,
+            "csrf_token": csrf_token, "cape_available": available,
             "cape_availability_reason": reason}
 
 
@@ -452,7 +457,7 @@ def collect_cape_report(task_id, output_dir, sha256_hash):
     return report_path
 
 
-def analyze_sample(sample_path, use_cape=False):
+def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
     sample = Path(sample_path).resolve()
     if not sample.is_file():
         raise FileNotFoundError("Sample file not found.")
@@ -460,33 +465,48 @@ def analyze_sample(sample_path, use_cape=False):
     pe_info = inspect_pe(sample)
     sha256_hash, sha512_hash, md5_hash = calculate_hashes(sample)
     output_dir = malware_info / sha256_hash
-    archive_path = archive_sample(sample, malware_info, sha256_hash, sha512_hash)
-    metadata_path = output_dir / "metadata.json"
-    metadata = {
-        "sha256": sha256_hash, "sha512": sha512_hash, "md5": md5_hash,
-        "filename": sample.name, "size": sample.stat().st_size,
-        "static_status": "pending", "cape_status": "pending", "cape_task_id": None
-    }
-    if metadata_path.is_file():
-        with metadata_path.open(encoding="utf-8") as file:
-            previous = json.load(file)
-        if not isinstance(previous, dict) or previous.get("sha256") != sha256_hash or previous.get("sha512") != sha512_hash:
-            raise ValueError("Stored sample metadata does not match both hashes.")
-        metadata.update(previous)
-    metadata["archive"] = {"filename": archive_path.name, "encryption": "AES-256", "status": "verified"}
-    metadata["pe"] = pe_info
-    if metadata.get("cape_status") == "reported" and not (output_dir / "cape.json").is_file():
-        metadata["cape_status"] = "pending"
-        metadata.pop("cape_summary", None)
-    if metadata.get("cape_status") != "reported" and not use_cape:
-        metadata["cape_status"] = "not_requested"
-    if metadata.get("static_status") == "completed" and not all((output_dir / name).is_file() for name in (*REPORTS.values(), "yara.txt")):
-        metadata["static_status"] = "pending"
+    with storage_lock:
+        archive_path = archive_sample(sample, malware_info, sha256_hash, sha512_hash)
+        metadata_path = output_dir / "metadata.json"
+        metadata = {
+            "sha256": sha256_hash, "sha512": sha512_hash, "md5": md5_hash,
+            "filename": sample.name, "size": sample.stat().st_size,
+            "static_status": "pending", "cape_status": "pending", "cape_task_id": None
+        }
+        if metadata_path.is_file():
+            with metadata_path.open(encoding="utf-8") as file:
+                previous = json.load(file)
+            if not isinstance(previous, dict) or previous.get("sha256") != sha256_hash or previous.get("sha512") != sha512_hash:
+                raise ValueError("Stored sample metadata does not match both hashes.")
+            metadata.update(previous)
+        metadata["archive"] = {"filename": archive_path.name, "encryption": "AES-256", "status": "verified"}
+        metadata["pe"] = pe_info
+        metadata.setdefault("speakeasy_status", "not_requested")
+        if metadata.get("cape_status") == "reported" and not (output_dir / "cape.json").is_file():
+            metadata["cape_status"] = "pending"
+            metadata.pop("cape_summary", None)
+        if metadata.get("cape_status") != "reported" and not use_cape:
+            metadata["cape_status"] = "not_requested"
+        if metadata.get("static_status") == "completed" and not all((output_dir / name).is_file() for name in (*REPORTS.values(), "yara.txt")):
+            metadata["static_status"] = "pending"
 
-    if use_cape and metadata.get("cape_status") != "reported":
         write_json_report(metadata_path, metadata)
-        session.authorize()
+        register_hashes(sha256_hash, sha512_hash)
+
+    # Refresh the local signature result on every submission, even cached analyses.
+    metadata["clamav"] = scan_clamav(sample)
     write_json_report(metadata_path, metadata)
+
+    cape_authorized = True
+    if use_cape and metadata.get("cape_status") != "reported":
+        try:
+            session.authorize()
+        except CapeManagerError as error:
+            cape_authorized = False
+            metadata["cape_status"] = "failed"
+            metadata["cape_error"] = str(error)
+            write_json_report(metadata_path, metadata)
+
     if metadata.get("static_status") != "completed":
         try:
             results = analyze_with_hextopsy(sample, output_dir, metadata.get("hextopsy"))
@@ -507,11 +527,22 @@ def analyze_sample(sample_path, use_cape=False):
             write_json_report(metadata_path, metadata)
             raise
 
-    if metadata.get("static_status") == "completed":
-        with storage_lock:
-            register_hashes(sha256_hash, sha512_hash)
+    if use_speakeasy:
+        metadata["speakeasy_status"] = "running"
+        metadata.pop("speakeasy_error", None)
+        metadata.pop("speakeasy_summary", None)
+        write_json_report(metadata_path, metadata)
+        try:
+            if pe_info["architecture"] not in ("x86", "x64"):
+                raise ValueError("Speakeasy supports x86/x64 PE files only.")
+            metadata["speakeasy_summary"] = scan_speakeasy(sample, output_dir, write_json_report)
+            metadata["speakeasy_status"] = "reported"
+        except Exception as error:
+            metadata["speakeasy_status"] = "failed"
+            metadata["speakeasy_error"] = str(error)
+        write_json_report(metadata_path, metadata)
 
-    if not use_cape or metadata.get("cape_status") == "reported":
+    if not use_cape or not cape_authorized or metadata.get("cape_status") == "reported":
         write_json_report(metadata_path, metadata)
         return metadata
 
@@ -587,22 +618,22 @@ def submit_sample():
     if os.geteuid() == 0 or request.host != "127.0.0.1:8080" or not secrets.compare_digest(request.form.get("csrf_token", ""), csrf_token):
         return "Forbidden", 403
     mode = request.form.get("mode", "static")
-    if mode not in ("static", "cape"):
-        return "Invalid analysis mode", 400
-    if mode == "cape":
+    if mode not in ("static", "cape", "speakeasy", "full"):
+        return redirect(url_for("index", message="Invalid analysis mode"), code=303)
+    if mode in ("speakeasy", "full"):
+        available, reason = check_speakeasy_availability()
+        if not available:
+            return redirect(url_for("index", message=reason), code=303)
+    if mode in ("cape", "full"):
         available, reason = check_cape_availability()
         if not available:
-            return render_template("index.html", message=reason,
-                                   jobs=analysis_queue.jobs() if analysis_queue else []), 503
-    if mode == "cape" and request.form.get("cape_cleanup_consent") != "accepted":
-        return "Explicit consent to complete CAPE data deletion is required.", 400
+            return redirect(url_for("index", message=reason), code=303)
+    if mode in ("cape", "full") and request.form.get("cape_cleanup_consent") != "accepted":
+        return redirect(url_for("index", message="Explicit consent to complete CAPE data deletion is required."), code=303)
     uploaded_file = request.files.get("sample")
 
     if uploaded_file is None or not uploaded_file.filename:
-        return render_template(
-            "index.html",
-            message="No file selected."
-        ), 400
+        return redirect(url_for("index", message="No file selected."), code=303)
 
     filename = secure_filename(uploaded_file.filename)
 
@@ -621,26 +652,19 @@ def submit_sample():
             sample_size = sample_path.stat().st_size
 
             if sample_size == 0:
-                return render_template(
-                    "index.html",
-                    message="The submitted file is empty."
-                ), 400
+                return redirect(url_for("index", message="The submitted file is empty."), code=303)
 
             if sample_size > MAX_SAMPLE_SIZE:
-                return render_template(
-                    "index.html",
-                    message="Maximum sample size exceeded."
-                ), 413
+                return redirect(url_for("index", message="Maximum sample size exceeded."), code=303)
 
             print(f"[VenomStrike] Sample received: {filename}")
 
             inspect_pe(sample_path)
             job = analysis_queue.enqueue(sample_path, filename, mode)
-            from flask import redirect, url_for
             return redirect(url_for("index", job=job), code=303)
 
     except InvalidPEError as error:
-        return render_template("index.html", message=str(error)), 400
+        return redirect(url_for("index", message=str(error)), code=303)
 
     except Exception as error:
         print(
@@ -648,19 +672,13 @@ def submit_sample():
             file=sys.stderr
         )
 
-        return render_template(
-            "index.html",
-            message="Analysis failed. Check the terminal for details."
-        ), 500
+        return redirect(url_for("index", message="Analysis failed. Check the terminal for details."), code=303)
 
 
 
 @app.errorhandler(413)
 def file_too_large(error):
-    return render_template(
-        "index.html",
-        message="Maximum sample size exceeded."
-    ), 413
+    return redirect(url_for("index", message="Maximum sample size exceeded."), code=303)
 
 
 
