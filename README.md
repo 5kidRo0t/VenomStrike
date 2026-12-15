@@ -9,6 +9,23 @@
 
 <img width="1536" height="1024" alt="Infografía VenomStrike_ aislamiento en contenedores" src="https://github.com/user-attachments/assets/20f0c2ae-7d20-43ae-9256-91cca9ad06cf" />
 
+## ⚠️ Important Notice Regarding CAPE Sandbox
+
+> [!WARNING]
+> **CAPE Sandbox will not be included in the future VenomStrike automated installer.**
+>
+> For security reasons, we have decided not to distribute, install, or automatically configure CAPE Sandbox as part of VenomStrike.
+>
+> The installation, configuration, virtualization, network isolation, and maintenance of CAPE Sandbox will be the sole responsibility of the user, who must ensure that their dynamic analysis environment is properly configured and isolated.
+
+VenomStrike is designed to work alongside CAPE Sandbox through its REST API, allowing users to leverage its dynamic analysis capabilities from a unified web interface.
+
+However, **CAPE Sandbox is an entirely optional component and is not a mandatory dependency of VenomStrike.**
+
+Users who choose not to use CAPE Sandbox will retain access to all static analysis capabilities, ClamAV and YARA detection, and Speakeasy emulation, protected by the Rootless Podman-based isolation architecture.
+
+The decision to exclude CAPE Sandbox from the future installer reflects our commitment to security and the risks associated with providing an automated configuration of an environment intended to execute real malware.
+
 
 ## 🇪🇸 Estado actual del desarrollo
 
