@@ -7,6 +7,14 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+import tempfile
+if __package__:
+    from .container_manager import run_isolated, ContainerError, PE_IMAGE, INPUT
+    from .clamav_scanner import scan_clamav
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from modules.container_manager import run_isolated, ContainerError, PE_IMAGE, INPUT
+    from modules.clamav_scanner import scan_clamav
 
 CHUNK_SIZE = 1024 * 1024
 MAX_FILE_SIZE = 100 * 1024 * 1024
@@ -29,43 +37,12 @@ def calculate_hashes(file_path):
     }
 
 def detect_malware_name(sample_path, md5):
-    clamscan = shutil.which("clamscan")
-
-    if clamscan is None:
-        return f"Unknown_{md5}", "CLAMAV_NOT_FOUND"
-
-    try:
-        result = subprocess.run(
-            [
-                clamscan,
-                "--no-summary",
-                "--infected",
-                str(sample_path)
-            ],
-            capture_output=True,
-            text=True,
-            timeout=180
-        )
-
-    except subprocess.TimeoutExpired:
-        return f"Unknown_{md5}", "CLAMAV_TIMEOUT"
-
-    except OSError:
-        return f"Unknown_{md5}", "CLAMAV_ERROR"
-
-    if result.returncode == 1:
-        for line in result.stdout.splitlines():
-            match = re.search(r":\s*(.+?)\s+FOUND\s*$", line)
-
-            if match:
-                return match.group(1).strip(), "DETECTED"
-
-        return f"Unknown_{md5}", "DETECTION_NAME_UNAVAILABLE"
-
-    if result.returncode == 0:
-        return f"Unknown_{md5}", "CLEAN"
-
-    return f"Unknown_{md5}", "CLAMAV_ERROR"
+    result = scan_clamav(sample_path)
+    if result['status'] == 'detected':
+        return result['signature'], 'DETECTED'
+    if result['status'] == 'undetected':
+        return f'Unknown_{md5}', 'CLEAN'
+    return f'Unknown_{md5}', 'CLAMAV_ERROR'
 
 def yara_identifier(name):
     identifier = re.sub(
@@ -125,20 +102,11 @@ rule {rule_name}
 '''
 
 def validate_with_yara(rule_path, sample_path, expected_rule):
-    yara = shutil.which("yara")
-
-    if yara is None:
-        return None
-
     try:
-        result = subprocess.run(
-            [yara, str(rule_path), str(sample_path)],
-            capture_output=True,
-            text=True,
-            timeout=30
-        )
-
-    except (subprocess.TimeoutExpired, OSError):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copyfile(rule_path, Path(tmp) / 'generated.yar')
+            result = run_isolated(PE_IMAGE, sample_path, ['yara', '/rules/generated.yar', INPUT], timeout=30, max_output=1024*1024, rules=tmp)
+    except (subprocess.TimeoutExpired, OSError, ContainerError):
         return False
 
     if result.returncode != 0:
@@ -194,22 +162,24 @@ def main():
             clamav_status
         )
 
+        rule_name = f"{yara_identifier(malware_name)}_malware"
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = Path(tmp) / 'candidate.yar'
+            candidate.write_text(rule, encoding='utf-8')
+            if not validate_with_yara(candidate, sample_path, rule_name):
+                return 2
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(rule, encoding="utf-8")
-
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=output_path.parent, delete=False) as handle:
+            staged = Path(handle.name)
+            try:
+                handle.write(rule)
+                handle.flush()
+                handle.close()
+                staged.replace(output_path)
+            finally:
+                staged.unlink(missing_ok=True)
     except (OSError, EOFError):
         return 1
-
-    rule_name = f"{yara_identifier(malware_name)}_malware"
-
-    validation = validate_with_yara(
-        output_path,
-        sample_path,
-        rule_name
-    )
-
-    if validation is False:
-        return 2
 
     return 0
 

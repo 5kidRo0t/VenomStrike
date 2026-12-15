@@ -35,7 +35,8 @@ dialog{max-width:520px;background:#191e25;color:#e7ebef;border:1px solid #a52229
 {% if det is mapping %}{% set families = det.get('families') or [] %}{% else %}{% set families = det | selectattr('family', 'defined') | map(attribute='family') | unique | list %}{% endif %}
 <section><h2>File information</h2><dl>
 {% for key,label in [('filename','Filename'),('size','Size (bytes)'),('md5','MD5'),('sha256','SHA256'),('sha512','SHA512')] %}<dt>{{ label }}</dt><dd><code>{{ result.get(key, 'Unavailable') }}</code></dd>{% endfor %}
-<dt>File type</dt><dd>{{ fi.get('type') or cape.get('file_type') or 'Unavailable' }}</dd>
+{% set pe = result.get('pe') or {} %}
+<dt>File type</dt><dd>{{ fi.get('type') or cape.get('file_type') or ([pe.get('format'), pe.get('type'), pe.get('architecture')] | select | join(' ')) or 'Unavailable' }}</dd>
 </dl></section>
 <div class="grid"><section><h2>Static analysis</h2><p class="metric">{{ result.get('static_status','Unknown') }}</p><table><thead><tr><th>Tool</th><th>Status</th></tr></thead><tbody>{% for tool,status in (result.get('hextopsy') or {}).items() %}<tr><td>{{ tool }}</td><td>{{ status }}</td></tr>{% endfor %}</tbody></table></section>
 <section><h2>CAPE Sandbox</h2><p class="metric">{{ result.get('cape_status','Unknown') }}</p><dl><dt>Cleanup</dt><dd>{{ result.get("cape_cleanup_status", "Not requested") }}</dd><dt>Task ID</dt><dd>{{ result.get('cape_task_id') or 'Unavailable' }}</dd></dl>{% if result.get('cape_error') %}<p class="error">{{ result.cape_error }}</p>{% endif %}</section></div>
@@ -58,7 +59,6 @@ dialog{max-width:520px;background:#191e25;color:#e7ebef;border:1px solid #a52229
 {% if cape %}
 {% set d = det if det is mapping else cape %}
 <section><h2>CAPE preliminary results</h2><dl><dt>Verdict</dt><dd>{{ d.get('malstatus') or 'Unavailable' }}</dd><dt>Score</dt><dd>{{ d.get('malscore') if d.get('malscore') is not none else 'Unavailable' }}</dd><dt>Families</dt><dd>{{ families | join(', ') or 'No family reported' }}</dd><dt>Signatures</dt><dd>{{ stats.get('signatures', cape.get('signature_count','Unavailable')) }}</dd><dt>Dropped files</dt><dd>{{ stats.get('dropped_files', cape.get('dropped_count','Unavailable')) }}</dd></dl></section>
-<section><h2>CAPE YARA detections</h2>{% for key in ['yara','cape_yara'] %}<h3>{{ key }}</h3>{% for match in d.get(key) or [] %}<pre>{{ match.get('name', 'Unnamed rule') if match is mapping else match }}</pre>{% else %}<p class="muted">No matches reported.</p>{% endfor %}{% endfor %}</section>
 {% endif %}{% endif %}
 </main><script>
 const form=document.getElementById('submit-form'), mode=document.getElementById('mode'), consent=document.getElementById('cape-consent'), dialog=document.getElementById('cleanup-dialog');
@@ -66,7 +66,7 @@ mode.addEventListener('change',()=>{consent.value='';document.getElementById('ca
 document.getElementById('cleanup-cancel').addEventListener('click',()=>{consent.value='';dialog.close();});
 dialog.addEventListener('cancel',()=>{consent.value='';});
 document.getElementById('cleanup-accept').addEventListener('click',()=>{consent.value='accepted';dialog.close();form.requestSubmit();});
-form.addEventListener('submit',event=>{if(['cape','full'].includes(mode.value) && consent.value!=='accepted'){event.preventDefault();dialog.showModal();return;}form.querySelector('button').disabled=true;document.getElementById('progress').textContent=['cape','full'].includes(mode.value)?'Analysis requested. Authorize CAPE in the system authentication dialog when prompted.':'Analysis requested. Adding to queue.';});
+form.addEventListener('submit',event=>{if(['cape','full'].includes(mode.value) && consent.value!=='accepted'){event.preventDefault();dialog.showModal();return;}form.querySelector('button').disabled=true;document.getElementById('progress').textContent=['cape','full'].includes(mode.value)?'Analysis queued. Authorize CAPE when this job starts, before sample analysis.':'Analysis requested. Adding to queue.';});
 const deletionForm=document.getElementById('delete-form'), deletionDialog=document.getElementById('delete-dialog');
 const choices=[...document.querySelectorAll('.sample-choice')]; let selectionMode=false, deletionTargets=[];
 document.getElementById('select-mode').onclick=()=>{selectionMode=!selectionMode;choices.forEach(c=>{c.hidden=!selectionMode;c.checked=false;});document.getElementById('delete-many').hidden=!selectionMode;document.getElementById('select-mode').textContent=selectionMode?'Cancel selection':'Select';};

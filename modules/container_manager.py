@@ -10,16 +10,31 @@ from pathlib import Path
 
 IMAGE = 'localhost/venomstrike-speakeasy:latest'
 MAX_REPORT = 64 * 1024 * 1024
+CRUN = '/usr/bin/crun'
 
 class ContainerError(RuntimeError):
     pass
 
-def check_speakeasy_availability():
+class ContainerCleanupError(ContainerError):
+    """The container or its client could not be confirmed stopped."""
+
+
+_cleanup_failure = None
+
+
+def check_image_availability(image_name):
+    if _cleanup_failure is not None:
+        return False, _cleanup_failure
     podman = shutil.which('podman')
     if not podman or os.geteuid() == 0:
         return False, 'Rootless Podman is required.'
+    if not os.path.isfile(CRUN) or not os.access(CRUN, os.X_OK):
+        return False, 'crun is required at ' + CRUN
     try:
-        info = subprocess.run([podman, 'info', '--format', 'json'], capture_output=True, text=True, timeout=10)
+        runtime = subprocess.run([CRUN, '--version'], capture_output=True, text=True, timeout=10)
+        if runtime.returncode or not runtime.stdout.startswith('crun version '):
+            return False, 'Cannot verify crun runtime.'
+        info = subprocess.run([podman, '--remote=false', '--cgroup-manager=systemd', 'info', '--format', 'json'], capture_output=True, text=True, timeout=10)
         if info.returncode:
             return False, 'Podman info failed: ' + info.stderr.strip()[:500]
         try:
@@ -29,65 +44,145 @@ def check_speakeasy_availability():
                 return False, 'Rootless Podman is required.'
             if security['seccompEnabled'] is not True:
                 return False, 'Seccomp is required.'
+            if host.get('serviceIsRemote') is not False:
+                return False, 'Local Podman is required.'
             if host['cgroupVersion'] != 'v2':
                 return False, 'Cgroups v2 are required.'
         except (ValueError, KeyError, TypeError):
             return False, 'Cannot verify Podman security settings from JSON.'
-        image = subprocess.run([podman, 'image', 'exists', IMAGE], timeout=10, capture_output=True)
+        image = subprocess.run([podman, '--remote=false', 'image', 'exists', image_name], timeout=10, capture_output=True)
         if image.returncode:
-            return False, 'Local Speakeasy image is missing.'
+            return False, 'Local analysis image is missing: ' + image_name
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
-    return True, 'Rootless Podman and local image available.'
+    return True, 'Rootless Podman, crun and local image available.'
+
+def check_speakeasy_availability():
+    return check_image_availability(IMAGE)
 
 def run_emulator(sample):
-    available, reason = check_speakeasy_availability()
+    result = run_isolated(IMAGE, sample, ['/bin/sh', '-c',
+        'set -eu; speakeasy -t /input/sample.exe -o /tmp/report.json --no-auto-mount '
+        '--limits-per-run-time 60 --limits-total-time 120 >&2; cat /tmp/report.json'],
+        timeout=180, max_output=MAX_REPORT + 4*1024*1024,
+        stream_limits=(MAX_REPORT, 4*1024*1024), raw=True)
+    if result.returncode:
+        raise ContainerError(f'Speakeasy exit {result.returncode}: ' + result.stderr[:4096].decode(errors='replace'))
+    return result.stdout
+
+STATIC_IMAGE = 'localhost/venomstrike-static:latest'
+PE_IMAGE = 'localhost/venomstrike-pe:latest'
+CLAM_IMAGE = 'localhost/venomstrike-clamav:latest'
+INPUT = '/input/sample.exe'
+
+
+def run_isolated(image, sample, command, *, timeout=120, max_output=15*1024*1024,
+                 memory_mb=1024, rules=None, database=None, stream_limits=None, raw=False):
+    """Run a trusted command in an ephemeral sandbox; return bounded text streams."""
+    global _cleanup_failure
+    if _cleanup_failure is not None:
+        raise ContainerCleanupError(_cleanup_failure)
+    available, reason = check_image_availability(image)
     if not available:
         raise ContainerError(reason)
-    name = 'venomstrike-' + uuid.uuid4().hex
     podman = shutil.which('podman')
-    with tempfile.TemporaryDirectory(prefix='venomstrike-emulation-') as tmp:
+    name = 'venomstrike-' + uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(prefix='venomstrike-static-') as tmp:
         source = Path(tmp) / 'sample.exe'
         shutil.copyfile(sample, source)
         source.chmod(0o400)
-        # Report travels through stdout; no writable host bind mount.
-        cmd = [podman, 'run', '--rm', '--name', name, '--pull=never',
-               '--network=none', '--cap-drop=ALL', '--security-opt=no-new-privileges',
-               '--read-only', '--read-only-tmpfs=false', '--userns=keep-id',
-               '--user', f'{os.getuid()}:{os.getgid()}', '--memory=1g', '--memory-swap=1g',
-               '--cpus=1', '--pids-limit=64', '--ipc=private', '--log-driver=none',
-               '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=128m',
-               '--tmpfs', '/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',
-               '--volume', f'{source}:/input/sample.exe:ro,nosuid,nodev,noexec',
-               '--entrypoint', '/bin/sh', IMAGE, '-c',
-               'set -eu; test "$(cat /sys/fs/cgroup/memory.max)" = 1073741824; '
-               'test "$(cat /sys/fs/cgroup/memory.swap.max)" = 0; '
-               'test "$(cat /sys/fs/cgroup/cpu.max)" = "100000 100000"; '
-               'test "$(cat /sys/fs/cgroup/pids.max)" = 64; '
-               'speakeasy -t /input/sample.exe -o /tmp/report.json --no-auto-mount '
-               '--limits-per-run-time 60 --limits-total-time 120 >&2; cat /tmp/report.json']
-        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            process = None
+        cmd = [podman, '--remote=false', '--cgroup-manager=systemd', '--runtime=' + CRUN, 'run', '--rm', '--name', name,
+            '--pull=never', '--stop-timeout=0',
+            '--network=none', '--cap-drop=ALL',
+            '--security-opt=no-new-privileges', '--read-only',
+            '--read-only-tmpfs=false', '--userns=keep-id',
+            '--user', f'{os.getuid()}:{os.getgid()}',
+            f'--memory={memory_mb}m', f'--memory-swap={memory_mb}m',
+            '--cpus=1', '--pids-limit=64', '--ipc=private', '--log-driver=none',
+            '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=128m',
+            '--tmpfs', '/dev/shm:rw,nosuid,nodev,noexec,size=64m,mode=1777',
+            '--env', 'LC_ALL=C', '--env', 'HOME=/tmp',
+            '--volume', f'{source}:{INPUT}:ro,nosuid,nodev,noexec']
+        if rules is not None:
+            folder = Path(tmp) / 'rules'
+            folder.mkdir(mode=0o700)
+            for item in Path(rules).iterdir():
+                if item.is_file() and not item.is_symlink() and item.suffix.lower() in ('.yar', '.yara'):
+                    shutil.copyfile(item, folder / item.name)
+                    (folder / item.name).chmod(0o400)
+            cmd += ['--volume', f'{folder}:/rules:ro,nosuid,nodev,noexec']
+        if database is not None:
+            db = Path(database).resolve(strict=True)
+            if not db.is_dir():
+                raise ContainerError('ClamAV database directory missing.')
+            cmd += ['--volume', f'{db}:/var/lib/clamav:ro,nosuid,nodev,noexec']
+        # Fail closed if the configured cgroup limits are not visible.
+        guard = (f'set -eu; test "$(cat /sys/fs/cgroup/memory.max)" = {memory_mb*1024*1024}; '
+                 'test "$(cat /sys/fs/cgroup/memory.swap.max)" = 0; '
+                 'test "$(cat /sys/fs/cgroup/cpu.max)" = "100000 100000"; '
+                 'test "$(cat /sys/fs/cgroup/pids.max)" = 64; exec "$@"')
+        cmd += ['--entrypoint', '/bin/sh', image, '-c', guard, 'guard', *command]
+        # Drain pipes with bounded buffers, not unbounded temporary files.
+        import selectors
+        proc = None
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            buffers = [bytearray(), bytearray()]
+            deadline = time.monotonic() + timeout
+            with selectors.DefaultSelector() as sel:
+                sel.register(proc.stdout, selectors.EVENT_READ, 0)
+                sel.register(proc.stderr, selectors.EVENT_READ, 1)
+                while sel.get_map():
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                    for key, _ in sel.select(min(.1, max(0, deadline-time.monotonic()))):
+                        block = os.read(key.fileobj.fileno(), 65536)
+                        if not block:
+                            sel.unregister(key.fileobj)
+                            continue
+                        if (sum(map(len, buffers)) + len(block) > max_output or
+                            (stream_limits is not None and len(buffers[key.data]) + len(block) > stream_limits[key.data])):
+                            raise ContainerError('Container output limit exceeded.')
+                        buffers[key.data].extend(block)
+            code = proc.wait(timeout=max(.01, deadline-time.monotonic()))
+            return subprocess.CompletedProcess(command, code, *(bytes(b) if raw else b.decode('utf-8', errors='replace') for b in buffers))
+        finally:
+            errors = []
             try:
-                process = subprocess.Popen(cmd, stdout=out, stderr=err)
-                deadline = time.monotonic() + 180
-                while process.poll() is None:
-                    if time.monotonic() > deadline:
-                        raise ContainerError('Container timeout (180 seconds).')
-                    if os.fstat(out.fileno()).st_size > MAX_REPORT or os.fstat(err.fileno()).st_size > 4*1024*1024:
-                        raise ContainerError('Container output limit exceeded.')
-                    time.sleep(.1)
-                if process.returncode:
-                    err.seek(0)
-                    raise ContainerError(f'Speakeasy exit {process.returncode}: ' + err.read(4096).decode(errors='replace'))
-                if os.fstat(out.fileno()).st_size > MAX_REPORT:
-                    raise ContainerError('Report too large.')
-                out.seek(0)
-                return out.read(MAX_REPORT + 1)
+                if proc is not None:
+                    try:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        errors.append(f'Podman client termination failed: {exc}')
+                    finally:
+                        for pipe in (proc.stdout, proc.stderr):
+                            if pipe is not None:
+                                try:
+                                    pipe.close()
+                                except OSError as exc:
+                                    errors.append(f'Pipe cleanup failed: {exc}')
             finally:
-                if process is not None and process.poll() is None:
-                    process.kill()
-                    process.wait()
-                cleanup = subprocess.run([podman, 'rm', '--force', '--ignore', name], capture_output=True, timeout=30)
-                if cleanup.returncode:
-                    raise ContainerError('Container cleanup could not be confirmed.')
+                try:
+                    cleanup = subprocess.run(
+                        [podman, '--remote=false', '--cgroup-manager=systemd',
+                         '--runtime=' + CRUN, 'rm', '--force', '--ignore', name],
+                        capture_output=True, timeout=30)
+                    if cleanup.returncode:
+                        errors.append(f'Container removal failed (exit {cleanup.returncode}).')
+                    else:
+                        exists = subprocess.run(
+                            [podman, '--remote=false', 'container', 'exists', name],
+                            capture_output=True, timeout=10)
+                        # Podman returns 1 for an absent container, 125 on error.
+                        if exists.returncode != 1:
+                            errors.append(f'Container absence not confirmed (exit {exists.returncode}).')
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    errors.append(f'Container cleanup failed: {exc}')
+                if errors:
+                    _cleanup_failure = (
+                        f'Analysis blocked: cleanup of {name} could not be confirmed. '
+                        + ' '.join(errors)
+                    )
+                    raise ContainerCleanupError(_cleanup_failure)

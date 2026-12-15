@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read-only local ClamAV scanning; no privileged operations."""
-import os
-import shutil
+from .container_manager import run_isolated, ContainerError, CLAM_IMAGE, INPUT
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,14 +11,9 @@ def scan_clamav(sample):
                   engine_version=None, database_version=None, database_date=None,
                   scan_date=datetime.now(timezone.utc).isoformat(), error=None,
                   exit_code=None)
-    binary = shutil.which('clamscan')
-    if not binary:
-        result['error'] = 'clamscan is not installed.'
-        return result
-    env = dict(os.environ, LC_ALL='C')
+    database = '/var/lib/clamav'
     try:
-        version = subprocess.run([binary, '--version'], capture_output=True,
-                                 text=True, errors='replace', timeout=15, env=env)
+        version = run_isolated(CLAM_IMAGE, sample, ['clamscan', '--version'], timeout=30, memory_mb=4096, database=database)
         if version.returncode == 0:
             parts = version.stdout.strip().split('/', 2)
             result['engine_version'] = parts[0].removeprefix('ClamAV ')
@@ -27,15 +21,14 @@ def scan_clamav(sample):
                 result['database_version'] = parts[1]
             if len(parts) > 2:
                 result['database_date'] = parts[2]
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, ContainerError, subprocess.TimeoutExpired):
         pass
     try:
-        path = str(Path(sample).resolve())
-        scan = subprocess.run([binary, '--no-summary', '--allmatch=yes',
+        path = INPUT
+        scan = run_isolated(CLAM_IMAGE, sample, ['clamscan', '--no-summary', '--allmatch=yes',
                                '--alert-exceeds-max=yes', '--max-filesize=100M',
-                               '--max-scansize=400M', '--', path],
-                              capture_output=True, text=True, errors='replace',
-                              timeout=180, env=env)
+                               '--max-scansize=400M', '--', path], timeout=180,
+                               memory_mb=4096, database=database)
         result['exit_code'] = scan.returncode
         prefix = path + ': '
         lines = [line[len(prefix):] for line in scan.stdout.splitlines()
@@ -58,6 +51,6 @@ def scan_clamav(sample):
                                scan.stdout.strip() or 'Unexpected ClamAV result.')[:4000]
     except subprocess.TimeoutExpired:
         result.update(status='error', error='ClamAV scan timed out (180 seconds).')
-    except OSError as exc:
+    except (OSError, ContainerError) as exc:
         result.update(status='error', error=str(exc))
     return result

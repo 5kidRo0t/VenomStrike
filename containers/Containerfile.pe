@@ -1,0 +1,5 @@
+FROM docker.io/library/python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends yara && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir pefile==2024.8.26
+COPY inspect_pe.py /opt/inspect_pe.py
+RUN mkdir -p /input /rules

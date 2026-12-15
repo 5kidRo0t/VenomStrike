@@ -18,13 +18,13 @@ import os
 import sys
 import hashlib
 import json
+import re
 import subprocess
 import shutil
 import tempfile
 import time
 import signal
 import secrets
-import pefile
 from datetime import datetime, timezone
 from pathlib import Path
 from flask import Flask, render_template, request
@@ -46,7 +46,7 @@ from modules.cape_manager import (cape_session, CapeManagerError, session,
 from modules.queue_manager import AnalysisQueue
 from modules.archive_manager import archive_sample, verify_archive
 from modules.clamav_scanner import scan_clamav
-from modules.container_manager import check_speakeasy_availability
+from modules.container_manager import (check_speakeasy_availability, check_image_availability, run_isolated, ContainerError, STATIC_IMAGE, PE_IMAGE, CLAM_IMAGE, INPUT)
 from modules.speakeasy_scanner import scan_speakeasy
 from modules.deletion_manager import delete_samples, DeletionConflict
 from flask import redirect, url_for
@@ -186,33 +186,41 @@ class InvalidPEError(ValueError):
 
 
 def inspect_pe(sample):
+    result = run_isolated(PE_IMAGE, sample, ['python3', '/opt/inspect_pe.py', INPUT], timeout=60, max_output=2*1024*1024)
+    if result.returncode:
+        raise ContainerError('PE inspection failed: ' + result.stderr[:1000])
     try:
-        pe = pefile.PE(str(sample), fast_load=True)
-    except pefile.PEFormatError as error:
-        raise InvalidPEError("The submitted file is not a valid PE.") from error
-    try:
-        magic = pe.OPTIONAL_HEADER.Magic
-        if magic not in (0x10B, 0x20B):
-            raise InvalidPEError("Unsupported PE optional header.")
-        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
-        machine = pe.FILE_HEADER.Machine
-        timestamp = pe.FILE_HEADER.TimeDateStamp
-        return {
-            "architecture": {0x14c: "x86", 0x8664: "x64", 0xaa64: "ARM64", 0x1c4: "ARM"}.get(machine, f"0x{machine:04x}"),
-            "format": "PE32+" if magic == 0x20B else "PE32",
-            "type": "DLL" if pe.is_dll() else "EXE" if pe.is_exe() else "PE",
-            "imphash": pe.get_imphash() or None,
-            "timestamp": timestamp,
-            "timestamp_utc": datetime.fromtimestamp(timestamp, timezone.utc).isoformat(),
-            "sections": [{"name": section.Name.rstrip(b"\0").decode("ascii", errors="replace"),
-                          "virtual_address": section.VirtualAddress,
-                          "virtual_size": section.Misc_VirtualSize,
-                          "raw_size": section.SizeOfRawData,
-                          "entropy": round(section.get_entropy(), 4)} for section in pe.sections],
-            "warnings": pe.get_warnings(),
-        }
-    finally:
-        pe.close()
+        data = json.loads(result.stdout)
+    except (ValueError, RecursionError) as exc:
+        raise ContainerError("Invalid PE JSON response.") from exc
+    if not isinstance(data, dict):
+        raise ContainerError('Invalid PE inspection response.')
+    if set(data) == {'invalid'} and isinstance(data['invalid'], str):
+        raise InvalidPEError('The submitted file is not a valid PE.')
+    info = data.get('pe')
+    if not isinstance(info, dict) or set(info) != {'architecture','format','type','imphash','timestamp','timestamp_utc','sections','warnings'}:
+        raise ContainerError('Invalid PE metadata.')
+    if info['format'] not in ('PE32','PE32+') or info['type'] not in ('EXE','DLL','PE') or not isinstance(info['architecture'], str) or not isinstance(info['sections'], list) or not isinstance(info['warnings'], list):
+        raise ContainerError('Invalid PE metadata values.')
+    def uint32(value):
+        return type(value) is int and 0 <= value <= 0xffffffff
+    def bounded(value, limit):
+        return isinstance(value, str) and len(value) <= limit
+    if (set(data) != {'pe'} or not re.fullmatch(r'x86|x64|ARM64|ARM|0x[0-9a-f]{4}', info['architecture'])
+        or not uint32(info['timestamp']) or not bounded(info['timestamp_utc'], 64)
+        or (info['imphash'] is not None and (not isinstance(info['imphash'], str) or not re.fullmatch(r'[0-9a-f]{32}', info['imphash'])))
+        or len(info['sections']) > 65535 or len(info['warnings']) > 10000
+        or not all(bounded(w, 16384) for w in info['warnings'])):
+        raise ContainerError('Invalid PE metadata values.')
+    if info['timestamp_utc'] != datetime.fromtimestamp(info['timestamp'], timezone.utc).isoformat():
+        raise ContainerError('Invalid PE timestamp.')
+    for section in info['sections']:
+        if (not isinstance(section, dict) or set(section) != {'name','virtual_address','virtual_size','raw_size','entropy'}
+            or not bounded(section['name'], 8)
+            or not all(uint32(section[k]) for k in ('virtual_address','virtual_size','raw_size'))
+            or type(section['entropy']) not in (int, float) or not 0 <= section['entropy'] <= 8):
+            raise ContainerError('Invalid PE section metadata.')
+    return info
 
 
 def register_hashes(sha256_hash, sha512_hash):
@@ -250,97 +258,28 @@ def stop_process(process):
 
 
 def analyze_with_hextopsy(sample, output_dir, previous=None):
-    available = [
-        tool for tool, command in TOOLS.items()
-        if shutil.which(command[0])
-    ]
-
     results = dict(previous or {})
-
-    for tool in available:
-        if results.get(tool) == "COMPLETED" and (output_dir / REPORTS[tool]).is_file():
+    for tool, command in TOOLS.items():
+        if results.get(tool) == 'COMPLETED' and (output_dir / REPORTS[tool]).is_file():
             continue
-        output_file = output_dir / REPORTS[tool]
-
-        timeout = LIMITS[tool]["timeout"]
-        max_output = LIMITS[tool]["max_output_mb"] * 1024 * 1024
-
-        status = "COMPLETED"
-        exit_code = None
-
+        status, exit_code, stdout_data, stderr_data = 'ERROR', None, '', ''
         try:
-            with tempfile.TemporaryFile() as stdout_tmp, \
-                 tempfile.TemporaryFile() as stderr_tmp:
-
-                process = subprocess.Popen(
-                    TOOLS[tool] + [str(sample)],
-                    stdout=stdout_tmp,
-                    stderr=stderr_tmp,
-                    start_new_session=(os.name == "posix")
-                )
-
-                start_time = time.monotonic()
-
-                while process.poll() is None:
-                    elapsed = time.monotonic() - start_time
-
-                    output_size = (
-                        os.fstat(stdout_tmp.fileno()).st_size +
-                        os.fstat(stderr_tmp.fileno()).st_size
-                    )
-
-                    if elapsed > timeout:
-                        status = "TIMEOUT"
-                        stop_process(process)
-                        break
-
-                    if output_size > max_output:
-                        status = "OUTPUT LIMIT"
-                        stop_process(process)
-                        break
-
-                    time.sleep(0.25)
-
-                exit_code = process.wait()
-
-                if status == "COMPLETED":
-                    output_size = (
-                        os.fstat(stdout_tmp.fileno()).st_size +
-                        os.fstat(stderr_tmp.fileno()).st_size
-                    )
-
-                    if output_size > max_output:
-                        status = "OUTPUT LIMIT"
-
-                stdout_tmp.seek(0)
-                stderr_tmp.seek(0)
-
-                stdout_data = stdout_tmp.read().decode(
-                    "utf-8", errors="replace"
-                )
-
-                stderr_data = stderr_tmp.read().decode(
-                    "utf-8", errors="replace"
-                )
-
-            if status == "COMPLETED" and exit_code != 0:
-                status = "ERROR"
-
-            with open(output_file, "w", encoding="utf-8") as report:
-                report.write(stdout_data)
-
-                if stderr_data:
-                    report.write("\n\n--- STDERR ---\n")
-                    report.write(stderr_data)
-
-                report.write(f"\n\n--- STATUS: {status} ---\n")
-                report.write(f"--- Exit code: {exit_code} ---\n")
-
-            results[tool] = status
-
-        except OSError:
-            results[tool] = "ERROR"
-
+            result = run_isolated(STATIC_IMAGE, sample, command + [INPUT],
+                timeout=LIMITS[tool]['timeout'], max_output=LIMITS[tool]['max_output_mb']*1024*1024)
+            exit_code, stdout_data, stderr_data = result.returncode, result.stdout, result.stderr
+            status = 'COMPLETED' if exit_code == 0 else 'ERROR'
+        except subprocess.TimeoutExpired:
+            status = 'TIMEOUT'
+        except (ContainerError, OSError) as exc:
+            stderr_data = str(exc)
+            if 'output limit' in stderr_data:
+                status = 'OUTPUT LIMIT'
+        with (output_dir / REPORTS[tool]).open('w', encoding='utf-8') as report:
+            report.write(stdout_data)
+            if stderr_data:
+                report.write('\n\n--- STDERR ---\n' + stderr_data)
+            report.write(f'\n\n--- STATUS: {status} ---\n--- Exit code: {exit_code} ---\n')
+        results[tool] = status
     return results
 
 
@@ -367,11 +306,6 @@ def generate_yara(sample):
 
 
 def scan_with_yara_binary(yara_rules_folder, target_file):
-    yara = shutil.which("yara")
-
-    if yara is None:
-        return None, "YARA_NOT_FOUND"
-
     if not yara_rules_folder.is_dir():
         return None, "RULES_FOLDER_NOT_FOUND"
 
@@ -383,17 +317,7 @@ def scan_with_yara_binary(yara_rules_folder, target_file):
             continue
 
         try:
-            result = subprocess.run(
-                [
-                    yara,
-                    str(rule_file),
-                    str(target_file)
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=60
-            )
+            result = run_isolated(PE_IMAGE, target_file, ['yara', '/rules/' + rule_file.name, INPUT], timeout=60, max_output=2*1024*1024, rules=yara_rules_folder)
 
             if result.returncode == 0 and result.stdout.strip():
                 matches.append(result.stdout.strip())
@@ -408,7 +332,7 @@ def scan_with_yara_binary(yara_rules_folder, target_file):
             failed = True
             matches.append(f"TIMEOUT [{rule_file.name}]")
 
-        except OSError as error:
+        except (OSError, ContainerError) as error:
             failed = True
             matches.append(f"ERROR [{rule_file.name}]: {error}")
 
@@ -462,6 +386,14 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
     if not sample.is_file():
         raise FileNotFoundError("Sample file not found.")
 
+    # Authorize in the single queue worker before any sample analysis.
+    if use_cape:
+        session.authorize()
+
+    for image in (STATIC_IMAGE, PE_IMAGE, CLAM_IMAGE):
+        available, reason = check_image_availability(image)
+        if not available:
+            raise ContainerError(reason)
     pe_info = inspect_pe(sample)
     sha256_hash, sha512_hash, md5_hash = calculate_hashes(sample)
     output_dir = malware_info / sha256_hash
@@ -497,16 +429,6 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
     metadata["clamav"] = scan_clamav(sample)
     write_json_report(metadata_path, metadata)
 
-    cape_authorized = True
-    if use_cape and metadata.get("cape_status") != "reported":
-        try:
-            session.authorize()
-        except CapeManagerError as error:
-            cape_authorized = False
-            metadata["cape_status"] = "failed"
-            metadata["cape_error"] = str(error)
-            write_json_report(metadata_path, metadata)
-
     if metadata.get("static_status") != "completed":
         try:
             results = analyze_with_hextopsy(sample, output_dir, metadata.get("hextopsy"))
@@ -527,6 +449,10 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
             write_json_report(metadata_path, metadata)
             raise
 
+    if metadata["clamav"]["status"] not in ("detected", "undetected"):
+        metadata["static_status"] = "partial"
+        write_json_report(metadata_path, metadata)
+
     if use_speakeasy:
         metadata["speakeasy_status"] = "running"
         metadata.pop("speakeasy_error", None)
@@ -542,7 +468,7 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
             metadata["speakeasy_error"] = str(error)
         write_json_report(metadata_path, metadata)
 
-    if not use_cape or not cape_authorized or metadata.get("cape_status") == "reported":
+    if not use_cape or metadata.get("cape_status") == "reported":
         write_json_report(metadata_path, metadata)
         return metadata
 
@@ -659,7 +585,9 @@ def submit_sample():
 
             print(f"[VenomStrike] Sample received: {filename}")
 
-            inspect_pe(sample_path)
+            # CAPE jobs validate the PE in the worker after authorization.
+            if mode not in ("cape", "full"):
+                inspect_pe(sample_path)
             job = analysis_queue.enqueue(sample_path, filename, mode)
             return redirect(url_for("index", job=job), code=303)
 
