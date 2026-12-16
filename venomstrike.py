@@ -39,17 +39,15 @@ from modules.cape_api import (
     wait_for_analysis
 )
 from modules.cape_parser import process_report, CapeParserError
-
-
-from modules.cape_manager import (cape_session, CapeManagerError, session,
-                                  check_cape_availability)
+from modules.sample_repository import get_dashboard_samples, get_statistics, get_sample
+from modules.cape_manager import (cape_session, CapeManagerError, session, check_cape_availability)
 from modules.queue_manager import AnalysisQueue
 from modules.archive_manager import archive_sample, verify_archive
 from modules.clamav_scanner import scan_clamav
 from modules.container_manager import (check_speakeasy_availability, check_image_availability, run_isolated, ContainerError, STATIC_IMAGE, PE_IMAGE, CLAM_IMAGE, INPUT)
 from modules.speakeasy_scanner import scan_speakeasy
 from modules.deletion_manager import delete_samples, DeletionConflict
-from flask import redirect, url_for
+from flask import abort, redirect, url_for
 from threading import RLock
 storage_lock = RLock()
 
@@ -510,14 +508,59 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
 @app.route("/")
 def index():
     jobs = analysis_queue.jobs() if analysis_queue else []
-    result = None
+    with storage_lock:
+        samples = get_dashboard_samples()
+        statistics = get_statistics(samples)
+        stored_hashes = {sample["sha256"] for sample in samples}
+
+    # The persistent queue records submission order; use it for recent uploads.
+    order = {job["sha256"]: job["seq"] for job in jobs if job.get("sha256")}
+    samples.sort(key=lambda sample: order.get(sample["sha256"], -1), reverse=True)
+
+    query = request.args.get("q", "").strip()[:256]
+    verdict = request.args.get("verdict", "all")
+    if verdict not in ("all", "malicious", "suspicious", "clean", "unknown"):
+        verdict = "all"
+    if query:
+        needle = query.casefold()
+        samples = [
+            sample for sample in samples
+            if needle in " ".join([
+                str(sample["filename"]), sample["sha256"],
+                *map(str, sample["families"]), *map(str, sample["tags"])
+            ]).casefold()
+        ]
+    if verdict != "all":
+        samples = [sample for sample in samples if sample["verdict"] == verdict]
+    per_page = request.args.get("per_page", 10, type=int)
+    if per_page not in (10, 20, 50):
+        per_page = 10
+    matched = len(samples)
+    pages = max(1, (matched + per_page - 1) // per_page)
+    page = max(1, min(pages, request.args.get("page", 1, type=int)))
+    start = (page - 1) * per_page
+
+    # Active samples must not be deleted while the worker is using them.
+    active = {job["sha256"] for job in jobs
+              if job.get("sha256") and job["status"] in ("pending", "running")}
     selected = request.args.get("job")
-    for job in jobs:
-        if job["id"] == selected and job["sha256"]:
-            path = malware_info / job["sha256"] / "metadata.json"
-            if path.is_file():
-                result = json.loads(path.read_text(encoding="utf-8"))
-    return render_template("index.html", jobs=jobs, result=result, message=request.args.get("message"))
+    return render_template(
+        "index.html", jobs=jobs, active_hashes=active, stored_hashes=stored_hashes,
+        active_count=sum(job["status"] in ("pending", "running") for job in jobs),
+        samples=samples[start:start + per_page], statistics=statistics,
+        query=query, verdict=verdict, matched=matched, per_page=per_page,
+        page=page, pages=pages, start=start, selected_job=selected,
+        message=request.args.get("message")
+    )
+
+
+@app.route("/sample/<sha256>")
+def sample_detail(sha256):
+    with storage_lock:
+        result = get_sample(sha256)
+    if result is None:
+        abort(404)
+    return render_template("sample.html", result=result)
 
 
 @app.route("/delete", methods=["POST"])

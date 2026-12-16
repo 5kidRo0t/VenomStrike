@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>{% block title %}VenomStrike{% endblock %}</title>
+  <link rel="icon" href="{{ url_for('static', filename='images/logo.png') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <div class="industrial-frame" aria-hidden="true"></div>
+  <header class="masthead">
+    <a class="brand" href="{{ url_for('index') }}"
+       aria-label="VenomStrike home">
+
+        <img src="{{ url_for('static', filename='images/header-logo.png') }}"
+             alt="VenomStrike - Local Malware Analysis Platform"
+             class="header-logo">
+
+    </a>
+  </header>
+  <main class="workspace">
+    {% block content %}{% endblock %}
+  </main>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

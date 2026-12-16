@@ -1,78 +1,154 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>VenomStrike</title>
-<style>
-:root{color-scheme:dark;--bg:#101317;--panel:#191e25;--border:#343c46;--accent:#9bd36a;--muted:#aab4bf}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#e7ebef;font:15px/1.6 system-ui,sans-serif}header{border-bottom:1px solid var(--border);padding:24px max(24px,calc((100% - 1100px)/2));background:#15191e}h1{margin:0;color:var(--accent);letter-spacing:1px}header p{margin:0;color:var(--muted)}main{max-width:1100px;margin:auto;padding:24px}section{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:22px;margin-bottom:18px}h2{font-size:19px;margin:0 0 16px}form{display:flex;flex-wrap:wrap;gap:14px;align-items:center}input{max-width:100%}button{background:var(--accent);color:#14200d;border:0;border-radius:5px;padding:10px 18px;font-weight:700;cursor:pointer}button:disabled{opacity:.6;cursor:wait}dl{display:grid;grid-template-columns:minmax(100px,160px) 1fr;gap:8px 16px;margin:0}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}code,pre{font-family:monospace;overflow-wrap:anywhere;white-space:pre-wrap}pre{background:var(--bg);padding:12px;border-radius:5px;max-height:300px;overflow:auto}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px;border-bottom:1px solid var(--border)}.muted{color:var(--muted)}.error{color:#ffac9f}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}.metric{font-size:24px;font-weight:700} @media(max-width:500px){dl{grid-template-columns:1fr}main{padding:12px}}
-dialog{max-width:520px;background:#191e25;color:#e7ebef;border:1px solid #a52229;border-radius:10px;padding:24px}dialog::backdrop{background:#000b}dialog h2{color:#ff7777}.dialog-actions{display:flex;justify-content:flex-end;gap:12px}.danger{background:#a52229;color:white}.cancel{background:#343c46;color:white}
-</style>
-</head>
-<body>
-<header><h1>VenomStrike</h1><p>Local Malware Analysis Platform</p></header>
-<main>
-<section><h2>Submit a sample</h2>
-<form action="/submit" method="POST" enctype="multipart/form-data" id="submit-form">
-<input type="hidden" name="cape_cleanup_consent" id="cape-consent" value="">
-<input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-<label for="mode">Analysis mode:</label><select id="mode" name="mode"><option value="static">Static analysis only</option><option value="speakeasy"{% if speakeasy_available %} selected{% else %} disabled{% endif %}>Static analysis + Speakeasy</option><option value="cape"{% if not cape_available %} disabled{% endif %}>Static analysis + CAPE</option><option value="full"{% if not (cape_available and speakeasy_available) %} disabled{% endif %}>Full analysis</option></select>
-<p class="{{ 'muted' if cape_available else 'error' }}" role="status">CAPE Sandbox: {{ 'Available' if cape_available else 'Unavailable' }} — {{ cape_availability_reason | default('Availability not verified.') }}</p>
-<p class="{{ 'muted' if speakeasy_available else 'error' }}">Speakeasy: {{ speakeasy_reason }}</p>
-<p id="cape-notice" hidden>CAPE requires administrative authorization through the system authentication dialog (Polkit), or the terminal if configured. Authorization is retained for this VenomStrike session. CAPE is stopped after each analysis. No password is collected by this website.</p>
-<label for="sample">Select a file for analysis:</label><input type="file" id="sample" name="sample" required><button type="submit">Submit for analysis</button>
-</form><dialog id="cleanup-dialog" aria-labelledby="cleanup-title"><h2 id="cleanup-title">CAPE Data Cleanup Warning</h2><p>After the required results have been successfully stored in VenomStrike, <strong>all existing CAPE Sandbox analysis data, including previous analyses, will be permanently deleted.</strong></p><p>This action cannot be undone. Do you wish to continue?</p><div class="dialog-actions"><button type="button" class="cancel" id="cleanup-cancel" autofocus>Cancel</button><button type="button" class="danger" id="cleanup-accept">Accept &amp; Continue</button></div></dialog><p class="muted" id="progress" role="status">Maximum sample size: 100 MB.</p></section>
-{% if message is defined and message %}<section role="status"><h2>Analysis status</h2><p>{{ message }}</p></section>{% endif %}
-<section><h2>Analysis queue</h2><p class="muted">One sample at a time. <a href="{{ url_for('index', job=request.args.get('job'), message=request.args.get('message')) }}">Refresh status</a></p>
-<form id="delete-form" action="/delete" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="confirmed" value="yes"><button type="button" id="select-mode">Select</button><button type="button" id="delete-many" class="danger" hidden>Delete selected</button>
-<table><thead><tr><th>Sample</th><th>Mode</th><th>Status</th><th>Details</th><th>Delete</th></tr></thead><tbody>{% for job in jobs|default([]) %}<tr><td>{{ job.filename }}</td><td>{{ job.mode }}</td><td>{{ job.status }}</td><td>{% if job.sha256 and job.status not in ['pending','running'] %}<a href="/?job={{ job.id }}">View report</a>{% endif %}{% if job.error %}<p class="error">{{ job.error }}</p>{% endif %}</td><td>{% if job.sha256 and job.status not in ['pending','running'] %}<input type="checkbox" class="sample-choice" value="{{ job.sha256 }}" aria-label="Select {{ job.filename }}" hidden><button type="button" class="danger delete-one" data-hash="{{ job.sha256 }}" aria-label="Delete {{ job.filename }}" title="Delete sample">&#128465;</button>{% endif %}</td></tr>{% else %}<tr><td colspan="5">No queued samples.</td></tr>{% endfor %}</tbody></table></form>
-<dialog id="delete-dialog"><h2>Delete samples?</h2><p id="delete-message"></p><p>All associated local reports, archives and hashes will be permanently deleted. This cannot be undone.</p><div class="dialog-actions"><button type="button" class="cancel" id="delete-cancel" autofocus>Cancel</button><button type="button" class="danger" id="delete-confirm">Delete permanently</button></div></dialog></section>
-{% if result is defined and result %}
-{% set cape = result.get('cape_summary') or {} %}
-{% set fi = cape.get('file_information') or {} %}
-{% set det = cape.get('detections', {}) %}
-{% set stats = cape.get('statistics') or {} %}
-{% if det is mapping %}{% set families = det.get('families') or [] %}{% else %}{% set families = det | selectattr('family', 'defined') | map(attribute='family') | unique | list %}{% endif %}
-<section><h2>File information</h2><dl>
-{% for key,label in [('filename','Filename'),('size','Size (bytes)'),('md5','MD5'),('sha256','SHA256'),('sha512','SHA512')] %}<dt>{{ label }}</dt><dd><code>{{ result.get(key, 'Unavailable') }}</code></dd>{% endfor %}
-{% set pe = result.get('pe') or {} %}
-<dt>File type</dt><dd>{{ fi.get('type') or cape.get('file_type') or ([pe.get('format'), pe.get('type'), pe.get('architecture')] | select | join(' ')) or 'Unavailable' }}</dd>
-</dl></section>
-<div class="grid"><section><h2>Static analysis</h2><p class="metric">{{ result.get('static_status','Unknown') }}</p><table><thead><tr><th>Tool</th><th>Status</th></tr></thead><tbody>{% for tool,status in (result.get('hextopsy') or {}).items() %}<tr><td>{{ tool }}</td><td>{{ status }}</td></tr>{% endfor %}</tbody></table></section>
-<section><h2>CAPE Sandbox</h2><p class="metric">{{ result.get('cape_status','Unknown') }}</p><dl><dt>Cleanup</dt><dd>{{ result.get("cape_cleanup_status", "Not requested") }}</dd><dt>Task ID</dt><dd>{{ result.get('cape_task_id') or 'Unavailable' }}</dd></dl>{% if result.get('cape_error') %}<p class="error">{{ result.cape_error }}</p>{% endif %}</section></div>
-<section><h2>Speakeasy emulation</h2><p class="metric">{{ result.get('speakeasy_status','not_requested') }}</p>
-{% if result.get('speakeasy_error') %}<p class="error">{{ result.speakeasy_error }}</p>{% endif %}
-{% if result.get('speakeasy_summary') %}<dl><dt>Report fields</dt><dd>{{ result.speakeasy_summary.top_level_fields | join(', ') }}</dd><dt>Report bytes</dt><dd>{{ result.speakeasy_summary.report_bytes }}</dd></dl><p class="muted">Raw report: Malware_Info/{{ result.sha256 }}/speakeasy.json</p>{% endif %}</section>
-{% set av = result.get('clamav') or {} %}
-<section><h2>Local ClamAV</h2>
-{% set av_status = av.get('status', 'not_scanned') %}
-<p class="metric{% if av_status in ['detected','error'] %} error{% endif %}">{{ {'detected':'Detected — malicious according to ClamAV','undetected':'Undetected','error':'Scan error','unavailable':'Unavailable','not_scanned':'Not scanned'}.get(av_status, 'Unknown') }}</p>
-<dl><dt>Signatures</dt><dd>{% for signature in av.get('signatures') or [] %}<div><code>{{ signature }}</code></div>{% else %}No signature reported{% endfor %}</dd>
-<dt>Engine version</dt><dd>{{ av.get('engine_version') or 'Unavailable' }}</dd>
-<dt>Database version</dt><dd>{{ av.get('database_version') or 'Unavailable' }}</dd>
-<dt>Database date</dt><dd>{{ av.get('database_date') or 'Unavailable' }}</dd>
-<dt>Scan date (UTC)</dt><dd>{{ av.get('scan_date') or 'Unavailable' }}</dd></dl>
-{% if av.get('error') %}<p class="error">{{ av.error }}</p>{% endif %}
-{% if av_status == 'undetected' %}<p class="muted">No detection does not guarantee that the sample is safe.</p>{% endif %}
-</section>
-<section><h2>Local YARA</h2><p>{{ result.get('yara_status','Unknown') }}</p>{% for match in result.get('yara_matches') or [] %}<pre>{{ match }}</pre>{% else %}<p class="muted">No matches available.</p>{% endfor %}</section>
-{% if cape %}
-{% set d = det if det is mapping else cape %}
-<section><h2>CAPE preliminary results</h2><dl><dt>Verdict</dt><dd>{{ d.get('malstatus') or 'Unavailable' }}</dd><dt>Score</dt><dd>{{ d.get('malscore') if d.get('malscore') is not none else 'Unavailable' }}</dd><dt>Families</dt><dd>{{ families | join(', ') or 'No family reported' }}</dd><dt>Signatures</dt><dd>{{ stats.get('signatures', cape.get('signature_count','Unavailable')) }}</dd><dt>Dropped files</dt><dd>{{ stats.get('dropped_files', cape.get('dropped_count','Unavailable')) }}</dd></dl></section>
-{% endif %}{% endif %}
-</main><script>
-const form=document.getElementById('submit-form'), mode=document.getElementById('mode'), consent=document.getElementById('cape-consent'), dialog=document.getElementById('cleanup-dialog');
-mode.addEventListener('change',()=>{consent.value='';document.getElementById('cape-notice').hidden=!['cape','full'].includes(mode.value);});
-document.getElementById('cleanup-cancel').addEventListener('click',()=>{consent.value='';dialog.close();});
-dialog.addEventListener('cancel',()=>{consent.value='';});
-document.getElementById('cleanup-accept').addEventListener('click',()=>{consent.value='accepted';dialog.close();form.requestSubmit();});
-form.addEventListener('submit',event=>{if(['cape','full'].includes(mode.value) && consent.value!=='accepted'){event.preventDefault();dialog.showModal();return;}form.querySelector('button').disabled=true;document.getElementById('progress').textContent=['cape','full'].includes(mode.value)?'Analysis queued. Authorize CAPE when this job starts, before sample analysis.':'Analysis requested. Adding to queue.';});
-const deletionForm=document.getElementById('delete-form'), deletionDialog=document.getElementById('delete-dialog');
-const choices=[...document.querySelectorAll('.sample-choice')]; let selectionMode=false, deletionTargets=[];
-document.getElementById('select-mode').onclick=()=>{selectionMode=!selectionMode;choices.forEach(c=>{c.hidden=!selectionMode;c.checked=false;});document.getElementById('delete-many').hidden=!selectionMode;document.getElementById('select-mode').textContent=selectionMode?'Cancel selection':'Select';};
-function askDelete(values){deletionTargets=[...new Set(values)];if(!deletionTargets.length)return;document.getElementById('delete-message').textContent=`Delete ${deletionTargets.length} sample(s)?`;deletionDialog.showModal();}
-document.querySelectorAll('.delete-one').forEach(b=>b.onclick=()=>askDelete([b.dataset.hash]));
-document.getElementById('delete-many').onclick=()=>askDelete(choices.filter(c=>c.checked).map(c=>c.value));
-document.getElementById('delete-cancel').onclick=()=>deletionDialog.close();
-document.getElementById('delete-confirm').onclick=()=>{deletionTargets.forEach(hash=>{const input=document.createElement('input');input.type='hidden';input.name='sha256';input.value=hash;deletionForm.appendChild(input);});deletionForm.requestSubmit();};
-</script></body></html>
+{% extends "base.html" %}
+{% macro icon(name) %}
+  {% if name == 'malicious' %}<span class="biohazard" aria-hidden="true">☣</span>
+  {% elif name == 'suspicious' %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M10.3 3.8 2 19a1.5 1.5 0 0 0 1.3 2.2h17.4A1.5 1.5 0 0 0 22 19L13.7 3.8a1.9 1.9 0 0 0-3.4 0Z"/><path d="M12 9v5m0 3v1"/></svg>
+  {% elif name == 'clean' %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 2 21 6v6c0 5-4 8-9 10-5-2-9-5-9-10V6Z"/><path d="m8 12 3 3 5-6"/></svg>
+  {% elif name == 'total' %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m12 2 10 5-10 5L2 7Zm-10 10 10 5 10-5M2 17l10 5 10-5"/></svg>
+  {% elif name == 'upload' %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M8 18H6a5 5 0 0 1-1-9.9 7 7 0 0 1 13.5.7A4.6 4.6 0 0 1 18 18h-2M12 22V10m-5 5 5-5 5 5"/></svg>
+  {% elif name == 'queue' %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="14" r="8"/><path d="M9 2h6m-3 0v4m0 3v6l3 2m4-12 2 2"/></svg>
+  {% elif name == 'search' %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>{% endif %}
+{% endmacro %}
+{% macro page_link(number, label, active=false) %}<a class="page-link{% if active %} current{% endif %}" href="{{ url_for('index', q=query, verdict=verdict, per_page=per_page, page=number) }}"{% if active %} aria-current="page"{% endif %}>{{ label }}</a>{% endmacro %}
+{% block content %}
+  {% if message %}<p class="notice" role="status">{{ message }}</p>{% endif %}
+  <section class="statistics" aria-label="Repository statistics">
+    {% for key, label in [('malicious','Malicious'),('suspicious','Suspicious'),('clean','Clean'),('total','Total Samples')] %}
+    <article class="stat panel {{ key }}">
+      <div class="stat-icon">{{ icon(key) }}</div>
+      <div class="stat-data"><h2>{{ label }}</h2><strong>{{ statistics[key] }}</strong></div>
+      {% if key != 'total' %}
+      <span class="stat-rate">{{ '%.1f'|format(100 * statistics[key] / statistics.total if statistics.total else 0) }}%</span>
+      {% else %}
+      <span class="unknown-count" title="Samples without a preliminary verdict">{{ statistics.unknown }} unknown</span>
+      {% endif %}
+    </article>
+    {% endfor %}
+  </section>
+
+  <form class="submission" action="{{ url_for('submit_sample') }}" method="POST" enctype="multipart/form-data" id="submit-form">
+    <input type="hidden" name="cape_cleanup_consent" id="cape-consent" value="">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="upload-panel panel">
+      <label for="sample" id="drop-zone" class="drop-zone">
+        {{ icon('upload') }}
+        <strong id="file-name">Drag and drop your sample here</strong>
+        <span class="browse">or click to select</span>
+        <span class="muted small">Maximum file size: 100 MB · PE (EXE, DLL)</span>
+        <input type="file" id="sample" name="sample" required>
+      </label>
+      <p class="form-feedback" id="progress" role="status"></p>
+    </div>
+    <div class="mode-panel panel">
+      <fieldset>
+        <legend>Analysis Mode</legend>
+        <div class="mode-options">
+          {% for value, label, available in [('static','Static only',true),('speakeasy','Static + Speakeasy',speakeasy_available),('cape','Static + CAPE',cape_available),('full','Full analysis',cape_available and speakeasy_available)] %}
+          <label class="mode-option">
+            <input type="radio" name="mode" value="{{ value }}" {% if (value == 'speakeasy' and speakeasy_available) or (value == 'static' and not speakeasy_available) %}checked{% endif %} {% if not available %}disabled{% endif %}>
+            <span>{{ label }}</span>
+          </label>
+          {% endfor %}
+        </div>
+      </fieldset>
+      <button class="start-button" id="start-analysis" type="submit"><span aria-hidden="true">▶</span> START ANALYSIS</button>
+      <div class="availability">
+        <span class="{{ 'available' if cape_available else 'unavailable' }}" title="{{ cape_availability_reason }}">● CAPE {{ 'available' if cape_available else 'unavailable' }}</span>
+        <span class="{{ 'available' if speakeasy_available else 'unavailable' }}" title="{{ speakeasy_reason }}">● Speakeasy {{ 'available' if speakeasy_available else 'unavailable' }}</span>
+      </div>
+      <p id="cape-notice" class="muted small" hidden>CAPE requests system authorization. VenomStrike never collects your password.</p>
+    </div>
+  </form>
+
+  <dialog id="cleanup-dialog" aria-labelledby="cleanup-title">
+    <h2 id="cleanup-title">CAPE Data Cleanup Warning</h2>
+    <p>After the required results have been successfully stored in VenomStrike, <strong>all existing CAPE Sandbox analysis data, including previous analyses, will be permanently deleted.</strong></p>
+    <p>This action cannot be undone. CAPE is stopped after each analysis. Authorization is retained for this VenomStrike session. No password is collected by this website.</p>
+    <div class="dialog-actions"><button type="button" class="secondary" id="cleanup-cancel" autofocus>Cancel</button><button type="button" class="danger" id="cleanup-accept">Accept &amp; Continue</button></div>
+  </dialog>
+
+  <div class="toolbar">
+    <form class="search-form" method="GET" action="{{ url_for('index') }}">
+      <label class="search-field">{{ icon('search') }}<input type="search" name="q" value="{{ query }}" placeholder="Search by SHA-256, file name, tag or family…" aria-label="Search samples" maxlength="256"></label>
+      <select name="verdict" aria-label="Filter by verdict">
+        {% for value,label in [('all','All verdicts'),('malicious','Malicious'),('suspicious','Suspicious'),('clean','Clean'),('unknown','Unknown')] %}
+        <option value="{{ value }}" {% if value == verdict %}selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+      <input type="hidden" name="per_page" value="{{ per_page }}">
+      <button class="secondary" type="submit">Search</button>
+      {% if query or verdict != 'all' %}<a class="clear-link" href="{{ url_for('index', per_page=per_page) }}">Clear</a>{% endif %}
+    </form>
+    <button class="queue-button" type="button" id="open-queue">{{ icon('queue') }} Queue ({{ active_count }}){% if active_count %}<span class="active-dot"></span>{% endif %}</button>
+  </div>
+
+  <section class="repository" aria-labelledby="recent-title">
+    <div class="section-header"><h2 id="recent-title">Recent Samples</h2><div class="sample-actions"><span class="muted">{{ matched }} {{ 'matching ' if query or verdict != 'all' else '' }}sample{{ 's' if matched != 1 else '' }}</span>{% if samples %}<button type="button" class="secondary small-button" id="select-mode">Select</button><button type="button" class="danger small-button" id="delete-many" hidden>Delete selected</button>{% endif %}</div></div>
+    <form id="delete-form" action="{{ url_for('delete_selected') }}" method="POST">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="confirmed" value="yes">
+      <div class="sample-list">
+        {% for sample in samples %}
+        <article class="sample-row {{ sample.verdict }}">
+          {% if sample.sha256 not in active_hashes %}<input type="checkbox" class="sample-choice" value="{{ sample.sha256 }}" aria-label="Select {{ sample.filename }}" hidden>{% endif %}
+          <div class="file-icon" aria-hidden="true"><span>{{ sample.type or 'PE' }}</span></div>
+          <div class="sample-identity">
+            <a class="sample-name" href="{{ url_for('sample_detail', sha256=sample.sha256) }}">{{ sample.filename }}</a>
+            <button type="button" class="hash-copy" data-hash="{{ sample.sha256 }}" title="Copy SHA-256: {{ sample.sha256 }}"><span>SHA-256: {{ sample.sha256 }}</span><span class="copy-label" aria-hidden="true">⧉</span></button>
+          </div>
+          <div class="sample-classification">
+            <strong>{{ sample.verdict|capitalize }}{% if sample.families %} · {{ sample.families|join(', ') }}{% endif %}</strong>
+            <div class="tags">{% for tag in [sample.format, sample.architecture] + sample.tags if tag %}<span>{{ tag }}</span>{% endfor %}</div>
+          </div>
+          <div class="score"><span>Score</span><strong>{{ '%.1f'|format(sample.score) if sample.score is not none else '—' }}</strong></div>
+          <div class="sample-date" title="Last available scan date (UTC)">{{ sample.date[:10] or '—' }}<small>{{ sample.date[11:16] if sample.date else '' }}{% if sample.date %} UTC{% endif %}</small></div>
+          <div class="row-actions">
+            {% if sample.sha256 not in active_hashes %}<button type="button" class="delete-one icon-button" data-hash="{{ sample.sha256 }}" title="Delete sample" aria-label="Delete {{ sample.filename }}">×</button>{% endif %}
+            <a href="{{ url_for('sample_detail', sha256=sample.sha256) }}" class="report-link" aria-label="View report for {{ sample.filename }}">›</a>
+          </div>
+        </article>
+        {% else %}
+        <div class="empty-state panel"><strong>{{ 'No matching samples' if query or verdict != 'all' else 'No samples yet' }}</strong><p>{{ 'Try another search or filter.' if query or verdict != 'all' else 'Submit a PE file to start building your local repository.' }}</p></div>
+        {% endfor %}
+      </div>
+    </form>
+    <div class="pagination">
+      <span class="muted">{{ start + 1 if matched else 0 }}–{{ start + samples|length }} of {{ matched }}</span>
+      <nav aria-label="Sample pages">
+        {% if page > 1 %}{{ page_link(1,'«') }}{{ page_link(page-1,'‹') }}{% endif %}
+        {% for n in range([1,page-2]|max, [pages,page+2]|min + 1) %}{{ page_link(n,n,n==page) }}{% endfor %}
+        {% if page < pages %}{{ page_link(page+1,'›') }}{{ page_link(pages,'»') }}{% endif %}
+      </nav>
+      <form method="get" action="{{ url_for('index') }}" class="page-size">
+        <input type="hidden" name="q" value="{{ query }}"><input type="hidden" name="verdict" value="{{ verdict }}">
+        <label for="per-page">Show</label>
+        <select id="per-page" name="per_page">{% for n in (10,20,50) %}<option value="{{ n }}" {% if n == per_page %}selected{% endif %}>{{ n }} per page</option>{% endfor %}</select>
+        <button type="submit" class="secondary small-button">Apply</button>
+      </form>
+    </div>
+    <p class="verdict-note">Preliminary verdicts are not a guarantee of safety. Dates reflect the last available scan.</p>
+  </section>
+
+  <dialog id="queue-dialog" aria-labelledby="queue-title" data-open="{{ 'yes' if selected_job else 'no' }}">
+    <div class="dialog-heading"><h2 id="queue-title">Analysis queue</h2><button type="button" class="secondary" id="close-queue" aria-label="Close queue">×</button></div>
+    <p class="muted">One sample at a time. {{ active_count }} active.</p>
+    <a class="refresh-link" href="{{ url_for('index', q=query, verdict=verdict, page=page, per_page=per_page, job=selected_job or 'queue') }}">Refresh status</a>
+    <div class="queue-list">
+      {% for job in jobs|reverse %}
+      <article class="job{% if job.id == selected_job %} selected-job{% endif %}">
+        <div><strong>{{ job.filename }}</strong><small>{{ {'static':'Static only','speakeasy':'Static + Speakeasy','cape':'Static + CAPE','full':'Full analysis'}.get(job.mode,job.mode) }}</small></div>
+        <span class="job-status {{ job.status }}">{% if job.status == 'running' %}<span class="spinner" aria-hidden="true"></span>{% endif %}{{ job.status }}</span>
+        <div class="row-actions">
+          {% if job.sha256 in stored_hashes and job.status not in ['pending','running'] %}<a class="report-link" href="{{ url_for('sample_detail', sha256=job.sha256) }}" aria-label="View report for {{ job.filename }}">›</a>{% endif %}
+          {% if job.sha256 and job.sha256 not in active_hashes and job.status not in ['pending','running'] %}<button type="button" class="delete-one icon-button" data-hash="{{ job.sha256 }}" aria-label="Delete {{ job.filename }}">×</button>{% endif %}
+        </div>
+        {% if job.error %}<p class="error">{{ job.error }}</p>{% endif %}
+      </article>
+      {% else %}<p class="muted">No queued samples.</p>{% endfor %}
+    </div>
+  </dialog>
+  <dialog id="delete-dialog" aria-labelledby="delete-title">
+    <h2 id="delete-title">Delete samples?</h2>
+    <p id="delete-message"></p><p>All associated local reports, archives and hashes will be permanently deleted. This cannot be undone.</p>
+    <div class="dialog-actions"><button type="button" class="secondary" id="delete-cancel" autofocus>Cancel</button><button type="button" class="danger" id="delete-confirm">Delete permanently</button></div>
+  </dialog>
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/dashboard.js') }}" defer></script>{% endblock %}

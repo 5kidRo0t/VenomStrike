@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}{{ result.filename }} — VenomStrike{% endblock %}
+{% block content %}
+<div class="report-page">
+  <a class="back-link" href="{{ url_for('index') }}">‹ Back to dashboard</a>
+  <h2 class="report-title">{{ result.filename }}</h2>
+{% if result is defined and result %}
+{% set cape = result.get('cape_summary') or {} %}
+{% set fi = cape.get('file_information') or {} %}
+{% set det = cape.get('detections', {}) %}
+{% set stats = cape.get('statistics') or {} %}
+{% if det is mapping %}{% set families = det.get('families') or [] %}{% else %}{% set families = det | selectattr('family', 'defined') | map(attribute='family') | unique | list %}{% endif %}
+<section><h2>File information</h2><dl>
+{% for key,label in [('filename','Filename'),('size','Size (bytes)'),('md5','MD5'),('sha256','SHA256'),('sha512','SHA512')] %}<dt>{{ label }}</dt><dd><code>{{ result.get(key, 'Unavailable') }}</code></dd>{% endfor %}
+{% set pe = result.get('pe') or {} %}
+<dt>File type</dt><dd>{{ fi.get('type') or cape.get('file_type') or ([pe.get('format'), pe.get('type'), pe.get('architecture')] | select | join(' ')) or 'Unavailable' }}</dd>
+</dl></section>
+<div class="grid"><section><h2>Static analysis</h2><p class="metric">{{ result.get('static_status','Unknown') }}</p><table><thead><tr><th>Tool</th><th>Status</th></tr></thead><tbody>{% for tool,status in (result.get('hextopsy') or {}).items() %}<tr><td>{{ tool }}</td><td>{{ status }}</td></tr>{% endfor %}</tbody></table></section>
+<section><h2>CAPE Sandbox</h2><p class="metric">{{ result.get('cape_status','Unknown') }}</p><dl><dt>Cleanup</dt><dd>{{ result.get("cape_cleanup_status", "Not requested") }}</dd><dt>Task ID</dt><dd>{{ result.get('cape_task_id') or 'Unavailable' }}</dd></dl>{% if result.get('cape_error') %}<p class="error">{{ result.cape_error }}</p>{% endif %}</section></div>
+<section><h2>Speakeasy emulation</h2><p class="metric">{{ result.get('speakeasy_status','not_requested') }}</p>
+{% if result.get('speakeasy_error') %}<p class="error">{{ result.speakeasy_error }}</p>{% endif %}
+{% if result.get('speakeasy_summary') %}<dl><dt>Report fields</dt><dd>{{ result.speakeasy_summary.top_level_fields | join(', ') }}</dd><dt>Report bytes</dt><dd>{{ result.speakeasy_summary.report_bytes }}</dd></dl><p class="muted">Raw report: Malware_Info/{{ result.sha256 }}/speakeasy.json</p>{% endif %}</section>
+{% set av = result.get('clamav') or {} %}
+<section><h2>Local ClamAV</h2>
+{% set av_status = av.get('status', 'not_scanned') %}
+<p class="metric{% if av_status in ['detected','error'] %} error{% endif %}">{{ {'detected':'Detected — malicious according to ClamAV','undetected':'Undetected','error':'Scan error','unavailable':'Unavailable','not_scanned':'Not scanned'}.get(av_status, 'Unknown') }}</p>
+<dl><dt>Signatures</dt><dd>{% for signature in av.get('signatures') or [] %}<div><code>{{ signature }}</code></div>{% else %}No signature reported{% endfor %}</dd>
+<dt>Engine version</dt><dd>{{ av.get('engine_version') or 'Unavailable' }}</dd>
+<dt>Database version</dt><dd>{{ av.get('database_version') or 'Unavailable' }}</dd>
+<dt>Database date</dt><dd>{{ av.get('database_date') or 'Unavailable' }}</dd>
+<dt>Scan date (UTC)</dt><dd>{{ av.get('scan_date') or 'Unavailable' }}</dd></dl>
+{% if av.get('error') %}<p class="error">{{ av.error }}</p>{% endif %}
+{% if av_status == 'undetected' %}<p class="muted">No detection does not guarantee that the sample is safe.</p>{% endif %}
+</section>
+<section><h2>Local YARA</h2><p>{{ result.get('yara_status','Unknown') }}</p>{% for match in result.get('yara_matches') or [] %}<pre>{{ match }}</pre>{% else %}<p class="muted">No matches available.</p>{% endfor %}</section>
+{% if cape %}
+{% set d = det if det is mapping else cape %}
+<section><h2>CAPE preliminary results</h2><dl><dt>Verdict</dt><dd>{{ d.get('malstatus') or 'Unavailable' }}</dd><dt>Score</dt><dd>{{ d.get('malscore') if d.get('malscore') is not none else 'Unavailable' }}</dd><dt>Families</dt><dd>{{ families | join(', ') or 'No family reported' }}</dd><dt>Signatures</dt><dd>{{ stats.get('signatures', cape.get('signature_count','Unavailable')) }}</dd><dt>Dropped files</dt><dd>{{ stats.get('dropped_files', cape.get('dropped_count','Unavailable')) }}</dd></dl></section>
+{% endif %}{% endif %}
+
+</div>
+{% endblock %}
