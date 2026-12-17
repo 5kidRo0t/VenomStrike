@@ -15,6 +15,11 @@ from .container_manager import ContainerCleanupError
 
 ACTIVE = ('pending', 'running', 'cancelling')
 
+
+class ShutdownConflict(RuntimeError):
+    """The queue cannot yet be safely shut down from the dashboard."""
+
+
 class AnalysisQueue:
     def __init__(self, root, analyze, verify_archive=None, recover=None):
         self.root = Path(root)
@@ -183,6 +188,30 @@ class AnalysisQueue:
                 with closing(self.connect()) as db, db:
                     db.execute('UPDATE jobs SET status=?,sha256=?,error=? WHERE id=?', (status,digest,error,row['id']))
                 self.current_id = self.current_cancel = None
+
+    def begin_shutdown_if_idle(self):
+        """Check idleness and seal the queue in one critical section."""
+        with self.guard:
+            if self.stop.is_set():
+                raise ShutdownConflict('Shutdown is already in progress.')
+            if self.blocked:
+                raise ShutdownConflict(
+                    'Container cleanup is unconfirmed. Resolve the queue error before shutting down.'
+                )
+            if self.current_id is not None:
+                raise ShutdownConflict(
+                    'An analysis is in progress or still cleaning up. Wait for it to finish.'
+                )
+            with closing(self.connect()) as db:
+                if db.execute(
+                    "SELECT 1 FROM jobs WHERE status IN ('pending','running','cancelling') LIMIT 1"
+                ).fetchone():
+                    raise ShutdownConflict(
+                        'There are active or pending analyses. Finish or cancel them before shutting down.'
+                    )
+            # enqueue() and the worker both honor this flag under the same lock.
+            self.stop.set()
+            self.wake.set()
 
     def close(self):
         with self.guard:

@@ -156,3 +156,66 @@ document.querySelectorAll('.queue-cancel-form').forEach(form => form.addEventLis
 document.querySelectorAll('.queue-remove-form').forEach(form => form.addEventListener('submit', event => {
   if (!window.confirm('Remove this queue entry and its remaining upload? Stored sample reports will remain.')) event.preventDefault();
 }));
+
+
+// The server atomically verifies that the queue is idle and seals it before
+// acknowledging a shutdown. Do not rely on the dashboard's stale job count.
+const shutdownDialog = document.getElementById("shutdown-dialog");
+const shutdownForm = document.getElementById("shutdown-form");
+const shutdownCancel = document.getElementById("shutdown-cancel");
+const shutdownConfirm = document.getElementById("shutdown-confirm");
+const shutdownFeedback = document.getElementById("shutdown-feedback");
+let shutdownInProgress = false;
+
+function showShutdownFeedback(message, error = false) {
+    shutdownFeedback.textContent = message;
+    shutdownFeedback.classList.toggle("error", error);
+    shutdownFeedback.hidden = false;
+}
+
+document.getElementById("open-shutdown").addEventListener("click", () => {
+    shutdownFeedback.hidden = true;
+    shutdownFeedback.textContent = "";
+    shutdownDialog.showModal();
+});
+shutdownCancel.addEventListener("click", () => {
+    if (!shutdownInProgress) shutdownDialog.close();
+});
+shutdownDialog.addEventListener("cancel", event => {
+    if (shutdownInProgress) event.preventDefault();
+});
+
+shutdownForm.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (shutdownInProgress) return;
+    shutdownInProgress = true;
+    shutdownConfirm.disabled = true;
+    shutdownCancel.disabled = true;
+    showShutdownFeedback("Requesting shutdown…");
+
+    try {
+        const response = await fetch(shutdownForm.action, {
+            method: "POST",
+            body: new URLSearchParams(new FormData(shutdownForm)),
+            credentials: "same-origin",
+            cache: "no-store",
+            redirect: "error"
+        });
+        const result = await response.json().catch(() => ({}));
+        if (response.status === 202 && result.status === "shutting_down") {
+            document.getElementById("shutdown-title").textContent = "Shutdown requested";
+            showShutdownFeedback(result.message || "VenomStrike is closing safely. You can close this tab.");
+            // Keep the modal open: the page is no longer an operational dashboard.
+            shutdownConfirm.hidden = true;
+            shutdownCancel.hidden = true;
+            return;
+        }
+        showShutdownFeedback(result.message || "Shutdown was not accepted. Refresh the dashboard and try again.", true);
+    } catch {
+        showShutdownFeedback("Could not confirm shutdown. Check whether VenomStrike is still running before retrying.", true);
+    }
+
+    shutdownInProgress = false;
+    shutdownConfirm.disabled = false;
+    shutdownCancel.disabled = false;
+});

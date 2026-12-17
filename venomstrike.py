@@ -42,7 +42,8 @@ from modules.cape_api import (
 from modules.cape_parser import process_report, CapeParserError
 from modules.sample_repository import get_dashboard_samples, get_statistics, get_sample, get_samples
 from modules.cape_manager import (cape_session, CapeManagerError, session, check_cape_availability)
-from modules.queue_manager import AnalysisQueue
+from modules.queue_manager import AnalysisQueue, ShutdownConflict
+from modules.shutdown_gate import ShutdownGate
 from modules.archive_manager import archive_sample, verify_archive
 from modules.clamav_scanner import scan_clamav
 from modules.container_manager import (check_speakeasy_availability, check_image_availability, run_isolated, ContainerError, STATIC_IMAGE, PE_IMAGE, CLAM_IMAGE, INPUT)
@@ -121,6 +122,8 @@ yaragen_module = script / "modules" / "yaragen.py"
 yara_rules_folder = script / "modules" / "yar_rules"
 
 app = Flask(__name__)
+shutdown_gate = ShutdownGate(app.wsgi_app)
+app.wsgi_app = shutdown_gate
 
 MAX_SAMPLE_SIZE = 100 * 1024 * 1024
 
@@ -921,9 +924,48 @@ def file_too_large(error):
 
 
 
+def signal_backend_shutdown():
+    """Use the existing SIGTERM handler, only after the HTTP response closes."""
+    if shutdown_gate.claim_signal():
+        os.kill(os.getpid(), signal.SIGTERM)
+
+
+@app.route("/shutdown", methods=["POST"])
+def shutdown():
+    if (os.geteuid() == 0 or request.host != "127.0.0.1:8080"
+            or request.remote_addr != "127.0.0.1"
+            or request.headers.get("Origin", "http://127.0.0.1:8080") != "http://127.0.0.1:8080"
+            or not secrets.compare_digest(
+                request.form.get("csrf_token", "").encode("utf-8"), csrf_token.encode("ascii"))):
+        abort(403)
+    if request.form.get("confirmed") != "yes":
+        return {"message": "Explicit shutdown confirmation is required."}, 400
+    if analysis_queue is None:
+        return {"message": "Analysis queue is unavailable."}, 503
+
+    # Prepare the acknowledgement before sealing the queue. Closing this
+    # non-streaming response happens after Werkzeug has written its body.
+    response = make_response({
+        "status": "shutting_down",
+        "message": "Shutdown accepted. VenomStrike is closing safely. You can close this tab."
+    }, 202)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        shutdown_gate.begin(analysis_queue)
+    except ShutdownConflict as error:
+        return {"message": str(error)}, 409
+    except Exception as error:
+        print(f"[SHUTDOWN] Unable to verify queue state: {error}", file=sys.stderr)
+        return {"message": "Cannot verify queue state. Shutdown was not started."}, 503
+    response.call_on_close(signal_backend_shutdown)
+    return response
+
+
 @app.route("/health")
 def health():
-    return {"status": "running"}, 200
+    # Keep HTTP 200 while closing so the desktop launcher does not try to
+    # start another instance before the existing listener has stopped.
+    return {"status": "shutting_down" if shutdown_gate.requested else "running"}, 200
 
 
 def handle_shutdown_signal(signum, frame):

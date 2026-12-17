@@ -6,6 +6,7 @@
   {% elif name == 'total' %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m12 2 10 5-10 5L2 7Zm-10 10 10 5 10-5M2 17l10 5 10-5"/></svg>
   {% elif name == 'upload' %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M8 18H6a5 5 0 0 1-1-9.9 7 7 0 0 1 13.5.7A4.6 4.6 0 0 1 18 18h-2M12 22V10m-5 5 5-5 5 5"/></svg>
   {% elif name == 'queue' %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="14" r="8"/><path d="M9 2h6m-3 0v4m0 3v6l3 2m4-12 2 2"/></svg>
+  {% elif name == 'power' %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 2v10M6.3 5.7a9 9 0 1 0 11.4 0"/></svg>
   {% elif name == 'search' %}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></svg>{% endif %}
 {% endmacro %}
 {% macro page_link(number, label, active=false) %}<a class="page-link{% if active %} current{% endif %}" href="{{ url_for('index', q=query, verdict=verdict, per_page=per_page, page=number) }}"{% if active %} aria-current="page"{% endif %}>{{ label }}</a>{% endmacro %}
@@ -78,6 +79,7 @@
       {% if query or verdict != 'all' %}<a class="clear-link" href="{{ url_for('index', per_page=per_page) }}">Clear</a>{% endif %}
     </form>
     <button class="queue-button" type="button" id="open-queue">{{ icon('queue') }} Queue ({{ active_count }}){% if active_count %}<span class="active-dot"></span>{% endif %}</button>
+    <button class="shutdown-button" type="button" id="open-shutdown" title="Stop VenomStrike safely when the analysis queue is idle">{{ icon('power') }} Shutdown</button>
   </div>
 
   <section class="repository" aria-labelledby="recent-title">
@@ -154,6 +156,20 @@
       </article>
       {% else %}<p class="muted">No queued samples.</p>{% endfor %}
     </div>
+  </dialog>
+  <dialog id="shutdown-dialog" class="shutdown-dialog" aria-labelledby="shutdown-title">
+    <h2 id="shutdown-title">Shutdown VenomStrike?</h2>
+    <p>Stop the local analysis platform. Your stored samples, reports and queue history will remain available when you reopen VenomStrike.</p>
+    <p class="muted small">Finish or cancel any active and pending analyses before shutting down.</p>
+    <form method="post" action="{{ url_for('shutdown') }}" id="shutdown-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="confirmed" value="yes">
+      <p class="shutdown-feedback" id="shutdown-feedback" role="status" aria-live="polite" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>
+        <button type="submit" class="shutdown-button" id="shutdown-confirm">{{ icon('power') }} Shutdown</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="delete-dialog" aria-labelledby="delete-title">
     <h2 id="delete-title">Delete samples?</h2>

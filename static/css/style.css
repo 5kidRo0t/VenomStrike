@@ -369,3 +369,14 @@ dialog h2 {
 .queue-action{font-size:11px;padding:5px 8px;white-space:nowrap}
 @media(max-width:900px){.detail-columns{grid-template-columns:1fr}.detail-side{grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}.detail-hero{flex-wrap:wrap}.verdict-box{border-left:0;border-top:1px solid #3c503e;padding:12px 0 0;width:100%;justify-content:space-between}.detail-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:580px){.detail-side{grid-template-columns:1fr}.detail-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.detail-panel{padding:13px}.detail-identity{align-items:flex-start}.detail-hero{padding:13px}.file-facts{grid-template-columns:1fr;gap:4px;margin-bottom:12px}.file-facts dd{margin-bottom:5px}.detail-hash{grid-template-columns:1fr auto}.detail-hash code{grid-row:2;grid-column:1/-1}.detail-hash button{grid-row:1;grid-column:2}.data-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.signature-row{flex-wrap:wrap;gap:5px}.job{grid-template-columns:1fr auto}.job-actions{grid-column:1/-1}.reader-toolbar{flex-wrap:wrap}}
+
+
+/* Local application shutdown — distinct from sample deletion. */
+.shutdown-button{display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap;padding:8px 13px;border:1px solid #d65359;border-radius:3px 8px 3px 8px;background:linear-gradient(135deg,#402022,#211114);color:#ffd9d9;font-weight:700;box-shadow:inset 0 0 12px #a3263020;transition:border-color .15s,background .15s}
+.shutdown-button svg{width:20px;height:20px;color:#ff9090}
+.shutdown-button:hover:not(:disabled){background:#512328;border-color:#ff8585;color:#fff}
+.shutdown-dialog{border-color:#d65359;box-shadow:0 0 30px #a3263045}
+.shutdown-dialog h2{color:#ff9090}
+.shutdown-feedback{margin:14px 0 0;padding:10px 12px;border:1px solid #526653;border-radius:3px 8px 3px 8px;background:#111b13;overflow-wrap:anywhere}
+.shutdown-feedback.error{border-color:#a3454c;background:#241516;color:#ffc0c0}
+@media(max-width:980px){.toolbar{flex-wrap:wrap;gap:8px}.toolbar .search-form{flex-basis:100%}.toolbar .queue-button,.toolbar .shutdown-button{flex:1}}
