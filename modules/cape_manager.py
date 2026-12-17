@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 import shutil
 from .cape_api import check_connection, CapeAPIError
+from .cancellation import checkpoint, wait, AnalysisCancelled
 
 HELPER = '/usr/local/libexec/venomstrike/cape-supervisor'
 
@@ -97,7 +98,9 @@ class CapeSession:
 
     @contextmanager
     def analysis(self):
+        checkpoint()
         self.authorize()
+        checkpoint()
         self.command(b'START', b'START_OK')
         cleaned = False
         try:
@@ -108,7 +111,7 @@ class CapeSession:
                         break
                 except CapeAPIError:
                     pass
-                time.sleep(1)
+                wait(1)
             else:
                 raise CapeManagerError('CAPE API did not become ready.')
             def cleanup():

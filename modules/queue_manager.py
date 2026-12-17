@@ -6,11 +6,17 @@ import threading
 import uuid
 import fcntl
 import shutil
+import re
 from pathlib import Path
+from datetime import datetime, timezone
 from contextlib import closing
+from .cancellation import AnalysisCancelled, cancellation_scope
+from .container_manager import ContainerCleanupError
+
+ACTIVE = ('pending', 'running', 'cancelling')
 
 class AnalysisQueue:
-    def __init__(self, root, analyze, verify_archive=None):
+    def __init__(self, root, analyze, verify_archive=None, recover=None):
         self.root = Path(root)
         self.pending = self.root / 'pending'
         self.analyze = analyze
@@ -18,20 +24,32 @@ class AnalysisQueue:
         self.stop = threading.Event()
         self.wake = threading.Event()
         self.guard = threading.Lock()
+        self.current_id = None
+        self.current_cancel = None
+        self.blocked = None
         for path in (self.root, self.pending):
             path.mkdir(mode=0o700, exist_ok=True)
             if path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.getuid():
                 raise RuntimeError('Unsafe queue directory')
             path.chmod(0o700)
         self.lock = (self.root / 'worker.lock').open('a')
-        fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self.db = self.root / 'queue.db'
-        if self.db.is_symlink():
-            raise RuntimeError('Unsafe queue database')
-        with closing(self.connect()) as db, db:
-            db.execute('CREATE TABLE IF NOT EXISTS jobs (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, filename TEXT, mode TEXT, status TEXT, sha256 TEXT, error TEXT)')
-            db.execute("UPDATE jobs SET status='pending' WHERE status='running'")
-        self.db.chmod(0o600)
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.db = self.root / 'queue.db'
+            if self.db.is_symlink():
+                raise RuntimeError('Unsafe queue database')
+            if recover:
+                recover()
+            with closing(self.connect()) as db, db:
+                db.execute('CREATE TABLE IF NOT EXISTS jobs (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, filename TEXT, mode TEXT, status TEXT, sha256 TEXT, error TEXT, created_at TEXT)')
+                if 'created_at' not in {row[1] for row in db.execute('PRAGMA table_info(jobs)')}:
+                    db.execute('ALTER TABLE jobs ADD COLUMN created_at TEXT')
+                # Never silently restart an analysis after an abnormal termination.
+                db.execute("UPDATE jobs SET status='interrupted',error='Previous session ended unexpectedly; raw copy retained.' WHERE status IN ('running','cancelling')")
+            self.db.chmod(0o600)
+        except BaseException:
+            self.lock.close()
+            raise
         self.thread = threading.Thread(target=self.run, name='analysis-worker')
         self.thread.start()
 
@@ -41,9 +59,11 @@ class AnalysisQueue:
         return db
 
     def enqueue(self, source, filename, mode):
+        if not filename or Path(filename).name != filename or filename in ('.','..'):
+            raise ValueError('Invalid filename')
         with self.guard:
-            if self.stop.is_set():
-                raise RuntimeError('Queue is shutting down')
+            if self.stop.is_set() or self.blocked:
+                raise RuntimeError(self.blocked or 'Queue is shutting down')
             job = uuid.uuid4().hex
             folder = self.pending / job
             folder.mkdir(mode=0o700)
@@ -57,7 +77,8 @@ class AnalysisQueue:
                 with closing(self.connect()) as db, db:
                     with target.open('rb') as stream:
                         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-                    db.execute('INSERT INTO jobs(id,filename,mode,status,sha256) VALUES(?,?,?,?,?)', (job, filename, mode, 'pending', digest))
+                    db.execute('INSERT INTO jobs(id,filename,mode,status,sha256,created_at) VALUES(?,?,?,?,?,?)',
+                               (job, filename, mode, 'pending', digest, datetime.now(timezone.utc).isoformat()))
             except Exception:
                 shutil.rmtree(folder)
                 raise
@@ -68,28 +89,76 @@ class AnalysisQueue:
         with closing(self.connect()) as db:
             return [dict(row) for row in db.execute('SELECT * FROM jobs ORDER BY seq')]
 
+    def _remove_raw(self, job):
+        if not re.fullmatch(r'[0-9a-f]{32}', job):
+            raise ValueError('Invalid job ID')
+        folder = self.pending / job
+        if folder.is_symlink() or (folder.exists() and
+                (not folder.is_dir() or folder.stat().st_uid != os.getuid())):
+            raise OSError('Unsafe pending directory')
+        if folder.exists():
+            shutil.rmtree(folder)
+
+    def cancel(self, job):
+        with self.guard, closing(self.connect()) as db, db:
+            row = db.execute('SELECT status FROM jobs WHERE id=?', (job,)).fetchone()
+            if row is None:
+                raise ValueError('Job not found')
+            if row['status'] == 'pending':
+                self._remove_raw(job)
+                db.execute("UPDATE jobs SET status='cancelled',error=NULL WHERE id=?", (job,))
+                return 'cancelled'
+            if row['status'] in ('running', 'cancelling') and self.current_id == job:
+                self.current_cancel.set()
+                db.execute("UPDATE jobs SET status='cancelling' WHERE id=?", (job,))
+                return 'cancelling'
+            raise ValueError('Job is no longer active')
+
+    def remove_job(self, job):
+        with self.guard, closing(self.connect()) as db, db:
+            row = db.execute('SELECT status FROM jobs WHERE id=?', (job,)).fetchone()
+            if self.blocked:
+                raise ValueError('Cleanup unconfirmed; resolve it before removing queue entries.')
+            if not row or row['status'] in ACTIVE:
+                raise ValueError('Cancel the active job before removing it.')
+            self._remove_raw(job)
+            db.execute('DELETE FROM jobs WHERE id=?', (job,))
+
     def run(self):
         while not self.stop.is_set():
             with self.guard, closing(self.connect()) as db, db:
-                row = db.execute("SELECT * FROM jobs WHERE status='pending' ORDER BY seq LIMIT 1").fetchone()
+                row = None if self.blocked or self.stop.is_set() else db.execute(
+                    "SELECT * FROM jobs WHERE status='pending' ORDER BY seq LIMIT 1").fetchone()
                 if row:
+                    self.current_id = row['id']
+                    self.current_cancel = threading.Event()
                     db.execute("UPDATE jobs SET status='running' WHERE id=?", (row['id'],))
             if not row:
                 self.wake.wait(1)
                 self.wake.clear()
                 continue
             folder = self.pending / row['id']
-            try:
-                result = self.analyze(folder / row['filename'], use_cape=row['mode'] in ('cape','full'), use_speakeasy=row['mode'] in ('speakeasy','full'))
-                complete = result['static_status']=='completed' and (row['mode'] not in ('cape','full') or (result['cape_status']=='reported' and result.get('cape_cleanup_status')=='completed'))
-                complete = complete and (row['mode'] not in ('speakeasy','full') or result.get('speakeasy_status') == 'reported')
-                status = 'completed' if complete else 'partial'
-                digest = result['sha256']
-                error = '; '.join(str(e) for e in (result.get('cape_error') if row['mode'] in ('cape','full') else None, result.get('speakeasy_error') if row['mode'] in ('speakeasy','full') else None) if e) or None
-            except Exception as exc:
-                status, digest, error = 'failed', row['sha256'], str(exc)
+            status, digest, error = 'failed', row['sha256'], None
             verified = False
-            if self.verify_archive is not None:
+            try:
+                with cancellation_scope(self.current_cancel):
+                    result = self.analyze(folder / row['filename'], use_cape=row['mode'] in ('cape','full'),
+                                          use_speakeasy=row['mode'] in ('speakeasy','full'), created_at=row['created_at'])
+                    complete = result['static_status']=='completed' and (row['mode'] not in ('cape','full') or
+                        (result['cape_status']=='reported' and result.get('cape_cleanup_status')=='completed'))
+                    complete = complete and (row['mode'] not in ('speakeasy','full') or result.get('speakeasy_status') == 'reported')
+                    status = 'completed' if complete else 'partial'
+                    digest = result['sha256']
+                    error = '; '.join(str(e) for e in (result.get('cape_error') if row['mode'] in ('cape','full') else None,
+                            result.get('speakeasy_error') if row['mode'] in ('speakeasy','full') else None) if e) or None
+            except AnalysisCancelled:
+                status = 'cancelled'
+            except ContainerCleanupError as exc:
+                self.blocked = error = str(exc)
+            except Exception as exc:
+                error = str(exc)
+            # Archive verification is unnecessary when explicitly discarding an unstarted/cancelled raw upload.
+            if status != 'cancelled' and not self.blocked and self.verify_archive is not None:
                 try:
                     archived_digest = self.verify_archive(folder / row['filename'])
                     if digest is not None and digest != archived_digest:
@@ -100,17 +169,26 @@ class AnalysisQueue:
                     status = 'failed'
                     error = f'{error + "; " if error else ""}Archive verification failed: {exc}'
             with self.guard:
-                if verified:
+                if self.current_cancel.is_set() and status in ('completed','partial'):
+                    status = 'cancelled'
+                if self.stop.is_set() and status == 'cancelled':
+                    status = 'interrupted'
+                    error = 'Application closed; raw copy retained unless a verified archive exists.'
+                if verified or status == 'cancelled':
                     try:
-                        shutil.rmtree(folder)
+                        self._remove_raw(row['id'])
                     except OSError as exc:
+                        status = 'failed'
                         error = f'{error + "; " if error else ""}Raw copy cleanup failed: {exc}'
                 with closing(self.connect()) as db, db:
                     db.execute('UPDATE jobs SET status=?,sha256=?,error=? WHERE id=?', (status,digest,error,row['id']))
+                self.current_id = self.current_cancel = None
 
     def close(self):
         with self.guard:
             self.stop.set()
+            if self.current_cancel is not None:
+                self.current_cancel.set()
             self.wake.set()
         self.thread.join()
         self.lock.close()

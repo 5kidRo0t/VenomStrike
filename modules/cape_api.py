@@ -5,9 +5,12 @@
 import json
 import os
 import time
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import requests
+from .cancellation import checkpoint, wait
 
 
 CAPE_API_URL = "http://127.0.0.1:8000/apiv2"
@@ -24,6 +27,7 @@ class CapeAPIError(Exception):
 
 def api_request(method, endpoint, **kwargs):
 
+    checkpoint()
     url = f"{CAPE_API_URL}/{endpoint.lstrip('/')}"
 
     headers = {
@@ -68,6 +72,70 @@ def api_request(method, endpoint, **kwargs):
         )
 
     return result
+
+
+
+@contextmanager
+def open_payload_bundle(task_id, directory, max_bytes):
+    """Read CAPE's existing local, encrypted task bundle into a private
+    temporary file. No redirect, proxy, untrusted URL or report path is used.
+    """
+    if type(task_id) is not int or task_id <= 0:
+        raise CapeAPIError("Invalid CAPE task ID")
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise CapeAPIError("Invalid CAPE bundle size limit")
+    if CAPE_API_URL != "http://127.0.0.1:8000/apiv2":
+        raise CapeAPIError("Payload preservation requires the local CAPE API")
+
+    headers = {"Accept": "*/*", "Accept-Encoding": "identity"}
+    if CAPE_API_TOKEN:
+        headers["Authorization"] = f"Token {CAPE_API_TOKEN}"
+    url = f"{CAPE_API_URL}/tasks/get/payloadfiles/{task_id}/"
+    checkpoint()
+    # TemporaryFile has no permanent name and is closed on every exit path.
+    # Only the encrypted bundle is written here; never its expanded members.
+    with tempfile.TemporaryFile(mode="w+b", dir=directory) as spool:
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                with session.get(url, headers=headers, stream=True,
+                                 timeout=(5, REQUEST_TIMEOUT), allow_redirects=False) as response:
+                    checkpoint()
+                    if response.status_code != 200:
+                        raise CapeAPIError(f"CAPE payload API returned HTTP {response.status_code}")
+                    content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                    if content_type != "application/zip":
+                        raise CapeAPIError("CAPE payload API did not return an encrypted ZIP")
+                    encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
+                    if encoding not in ("", "identity"):
+                        raise CapeAPIError("Unexpected CAPE bundle content encoding")
+                    declared = response.headers.get("Content-Length")
+                    if declared is not None:
+                        if not declared.isascii() or not declared.isdecimal():
+                            raise CapeAPIError("Invalid CAPE bundle content length")
+                        declared = int(declared)
+                        if declared > max_bytes:
+                            raise CapeAPIError("CAPE bundle exceeds the download size limit")
+                    count = 0
+                    deadline = time.monotonic() + 300
+                    for block in response.iter_content(chunk_size=1024 * 1024):
+                        checkpoint()
+                        if time.monotonic() > deadline:
+                            raise CapeAPIError("CAPE bundle transfer timed out")
+                        if not block:
+                            continue
+                        count += len(block)
+                        if count > max_bytes:
+                            raise CapeAPIError("CAPE bundle exceeds the download size limit")
+                        spool.write(block)
+                    if count == 0 or (declared is not None and count != declared):
+                        raise CapeAPIError("Incomplete CAPE payload bundle")
+        except requests.exceptions.RequestException as error:
+            # Do not log request headers, tokens or response bodies.
+            raise CapeAPIError("CAPE payload API communication failed") from error
+        checkpoint()
+        spool.seek(0)
+        yield spool
 
 
 def check_connection():
@@ -179,7 +247,7 @@ def wait_for_analysis(task_id):
                 f"CAPE analysis failed: {status}"
             )
 
-        time.sleep(POLL_INTERVAL)
+        wait(POLL_INTERVAL)
 
     raise CapeAPIError(
         f"CAPE task {task_id} exceeded the waiting timeout"

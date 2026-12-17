@@ -4,9 +4,11 @@ import json
 import shutil
 import subprocess
 import uuid
-import tempfile
+import signal
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from .cancellation import checkpoint
 
 IMAGE = 'localhost/venomstrike-speakeasy:latest'
 MAX_REPORT = 64 * 1024 * 1024
@@ -21,6 +23,91 @@ class ContainerCleanupError(ContainerError):
 
 _cleanup_failure = None
 
+
+# A durable, project-local ledger doubles as the private mount directory.
+# The worker lock is acquired before recovery; never sweep other projects' containers.
+RUNTIME = Path(__file__).resolve().parent.parent / 'Queue' / 'runtime'
+
+def _remove_container(podman, name):
+    cleanup = subprocess.run(
+        [podman, '--remote=false', '--cgroup-manager=systemd', '--runtime=' + CRUN,
+         'rm', '--force', '--ignore', name], capture_output=True, timeout=30)
+    exists = subprocess.run([podman, '--remote=false', 'container', 'exists', name],
+                            capture_output=True, timeout=10)
+    if cleanup.returncode or exists.returncode != 1:
+        raise ContainerCleanupError(f'Container absence not confirmed: {name}')
+
+def _runtime_dir():
+    RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    if RUNTIME.is_symlink() or not RUNTIME.is_dir() or RUNTIME.stat().st_uid != os.getuid():
+        raise ContainerCleanupError('Unsafe runtime directory.')
+    RUNTIME.chmod(0o700)
+    return RUNTIME
+
+def _stop_orphan_client(podman, name):
+    """Stop only a surviving same-UID Podman run client for this ledger entry."""
+    # The instance lock is already held, so no worker can be launching this name.
+    expected = os.path.realpath(podman)
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            args = (entry/'cmdline').read_bytes().split(b'\0')
+            if os.path.realpath(os.fsdecode(args[0])) != expected or b'run' not in args or b'--name' not in args:
+                continue
+            index = args.index(b'--name')
+            if args[index+1] != name.encode():
+                continue
+            # pidfd prevents signaling a process whose PID was recycled.
+            pidfd = os.pidfd_open(int(entry.name))
+            try:
+                if (entry/'cmdline').read_bytes().split(b'\0') != args:
+                    continue
+                signal.pidfd_send_signal(pidfd,signal.SIGKILL)
+                import select
+                poller = select.poll()
+                poller.register(pidfd, select.POLLIN)
+                if not poller.poll(5000):
+                    raise ContainerCleanupError(f'Orphan client still active: {name}')
+            finally:
+                os.close(pidfd)
+        except (FileNotFoundError, ProcessLookupError, PermissionError, IndexError):
+            continue
+
+def recover_containers():
+    global _cleanup_failure
+    import re
+    root = _runtime_dir()
+    for folder in root.iterdir():
+        if not re.fullmatch(r'venomstrike-[0-9a-f]{32}', folder.name):
+            continue
+        if folder.is_symlink() or not folder.is_dir() or folder.stat().st_uid != os.getuid():
+            raise ContainerCleanupError('Unsafe container recovery record.')
+        podman = shutil.which('podman')
+        if not podman:
+            raise ContainerCleanupError('Podman required to recover interrupted analysis.')
+        _stop_orphan_client(podman, folder.name)
+        _remove_container(podman, folder.name)
+        shutil.rmtree(folder)
+    _cleanup_failure = None
+
+@contextmanager
+def _tracked_mount(name):
+    folder = _runtime_dir() / name
+    folder.mkdir(mode=0o700)
+    fd = os.open(folder.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        yield folder
+    finally:
+        # Keep the ledger and raw mount private until absence is confirmed.
+        if _cleanup_failure is None:
+            shutil.rmtree(folder)
 
 def check_image_availability(image_name):
     if _cleanup_failure is not None:
@@ -80,6 +167,7 @@ def run_isolated(image, sample, command, *, timeout=120, max_output=15*1024*1024
                  memory_mb=1024, rules=None, database=None, stream_limits=None, raw=False):
     """Run a trusted command in an ephemeral sandbox; return bounded text streams."""
     global _cleanup_failure
+    checkpoint()
     if _cleanup_failure is not None:
         raise ContainerCleanupError(_cleanup_failure)
     available, reason = check_image_availability(image)
@@ -87,7 +175,7 @@ def run_isolated(image, sample, command, *, timeout=120, max_output=15*1024*1024
         raise ContainerError(reason)
     podman = shutil.which('podman')
     name = 'venomstrike-' + uuid.uuid4().hex
-    with tempfile.TemporaryDirectory(prefix='venomstrike-static-') as tmp:
+    with _tracked_mount(name) as tmp:
         source = Path(tmp) / 'sample.exe'
         shutil.copyfile(sample, source)
         source.chmod(0o400)
@@ -126,13 +214,15 @@ def run_isolated(image, sample, command, *, timeout=120, max_output=15*1024*1024
         import selectors
         proc = None
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            checkpoint()
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
             buffers = [bytearray(), bytearray()]
             deadline = time.monotonic() + timeout
             with selectors.DefaultSelector() as sel:
                 sel.register(proc.stdout, selectors.EVENT_READ, 0)
                 sel.register(proc.stderr, selectors.EVENT_READ, 1)
                 while sel.get_map():
+                    checkpoint()
                     if time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired(cmd, timeout)
                     for key, _ in sel.select(min(.1, max(0, deadline-time.monotonic()))):
@@ -144,7 +234,13 @@ def run_isolated(image, sample, command, *, timeout=120, max_output=15*1024*1024
                             (stream_limits is not None and len(buffers[key.data]) + len(block) > stream_limits[key.data])):
                             raise ContainerError('Container output limit exceeded.')
                         buffers[key.data].extend(block)
-            code = proc.wait(timeout=max(.01, deadline-time.monotonic()))
+            while proc.poll() is None:
+                checkpoint()
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                time.sleep(.05)
+            code = proc.returncode
+            checkpoint()
             return subprocess.CompletedProcess(command, code, *(bytes(b) if raw else b.decode('utf-8', errors='replace') for b in buffers))
         finally:
             errors = []
@@ -165,20 +261,8 @@ def run_isolated(image, sample, command, *, timeout=120, max_output=15*1024*1024
                                     errors.append(f'Pipe cleanup failed: {exc}')
             finally:
                 try:
-                    cleanup = subprocess.run(
-                        [podman, '--remote=false', '--cgroup-manager=systemd',
-                         '--runtime=' + CRUN, 'rm', '--force', '--ignore', name],
-                        capture_output=True, timeout=30)
-                    if cleanup.returncode:
-                        errors.append(f'Container removal failed (exit {cleanup.returncode}).')
-                    else:
-                        exists = subprocess.run(
-                            [podman, '--remote=false', 'container', 'exists', name],
-                            capture_output=True, timeout=10)
-                        # Podman returns 1 for an absent container, 125 on error.
-                        if exists.returncode != 1:
-                            errors.append(f'Container absence not confirmed (exit {exists.returncode}).')
-                except (OSError, subprocess.TimeoutExpired) as exc:
+                    _remove_container(podman, name)
+                except (OSError, subprocess.TimeoutExpired, ContainerCleanupError) as exc:
                     errors.append(f'Container cleanup failed: {exc}')
                 if errors:
                     _cleanup_failure = (

@@ -68,7 +68,7 @@ def delete_samples(queue, root, index256, index512, requested):
                         with raw.open("rb") as stream:
                             hashes512.add(hashlib.file_digest(stream, "sha512").hexdigest())
             if digest in targets:
-                if row["status"] in ("pending", "running"):
+                if row["status"] in ("pending", "running", "cancelling"):
                     raise DeletionConflict("A selected sample is pending or running.")
                 matching.append((row["id"], folder))
                 found.add(digest)

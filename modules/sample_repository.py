@@ -2,6 +2,7 @@
 import json
 import re
 from pathlib import Path
+from .scoring_engine import assessment, VERSION as SCORING_VERSION
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -29,6 +30,19 @@ def get_sample(sha256):
             metadata = json.load(file)
 
         if isinstance(metadata, dict) and metadata.get("sha256") == sha256:
+            # Backward compatibility: old emulation metadata had only field
+            # names and byte counts. Build the compact projection once; never
+            # reload the raw report on every dashboard request.
+            summary = metadata.get("speakeasy_summary")
+            if metadata.get("speakeasy_status") == "reported" and (
+                    not isinstance(summary, dict) or not isinstance(summary.get("scoring"), dict)
+                    or summary["scoring"].get("version") != SCORING_VERSION):
+                from .sample_view import read_projection, project_emulation
+                projection = read_projection(directory, "speakeasy.json", project_emulation, [])
+                scoring = projection.get("scoring")
+                if isinstance(scoring, dict):
+                    metadata["speakeasy_summary"] = {**(summary if isinstance(summary, dict) else {}),
+                                                     "scoring": scoring}
             return metadata
     except (OSError, ValueError, UnicodeError, RecursionError) as error:
         print(f"[REPOSITORY] {sha256}: {error}")
@@ -60,22 +74,8 @@ def _strings(value):
 
 
 def get_sample_verdict(sample):
-    """Determine the preliminary sample verdict."""
-
-    detections = _mapping(_mapping(sample.get("cape_summary")).get("detections"))
-    cape_verdict = str(detections.get("malstatus", "")).lower()
-    clamav_status = _mapping(sample.get("clamav")).get("status")
-
-    if cape_verdict == "malicious" or clamav_status == "detected":
-        return "malicious"
-
-    if cape_verdict == "suspicious" or sample.get("yara_matches"):
-        return "suspicious"
-
-    if cape_verdict == "clean":
-        return "clean"
-
-    return "unknown"
+    """Determine the preliminary sample verdict from the same score policy."""
+    return assessment(sample)["verdict"]
 
 
 def get_dashboard_samples():
@@ -88,12 +88,14 @@ def get_dashboard_samples():
         pe = _mapping(sample.get("pe"))
         detections = _mapping(_mapping(sample.get("cape_summary")).get("detections"))
         clamav = _mapping(sample.get("clamav"))
+        risk = assessment(sample)
 
         results.append({
             "filename": sample.get("filename", "Unknown"),
             "sha256": sample["sha256"],
-            "verdict": get_sample_verdict(sample),
-            "score": detections.get("malscore") if isinstance(detections.get("malscore"), (int, float)) else None,
+            "verdict": risk["verdict"],
+            "score": risk["score"],
+            "score_source": risk["source"],
             "families": _strings(detections.get("families")),
             "architecture": pe.get("architecture"),
             "format": pe.get("format"),

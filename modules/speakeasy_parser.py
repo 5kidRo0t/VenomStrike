@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import json
 import math
+from .scoring_engine import emulation_scoring_summary
 
 def parse_report(raw):
     def invalid_constant(value):
@@ -38,5 +39,5 @@ def parse_report(raw):
             raise ValueError('Nonfinite JSON number.')
     if not isinstance(report, dict) or not report:
         raise ValueError('Expected a nonempty JSON object.')
-    # Schema-neutral until the first real report is available.
-    return report, {'top_level_fields': list(report), 'report_bytes': len(raw)}
+    return report, {'top_level_fields': list(report), 'report_bytes': len(raw),
+                    'scoring': emulation_scoring_summary(report)}

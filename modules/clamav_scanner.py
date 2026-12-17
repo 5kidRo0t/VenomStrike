@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read-only local ClamAV scanning; no privileged operations."""
-from .container_manager import run_isolated, ContainerError, CLAM_IMAGE, INPUT
+from .container_manager import run_isolated, ContainerError, ContainerCleanupError, CLAM_IMAGE, INPUT
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +21,8 @@ def scan_clamav(sample):
                 result['database_version'] = parts[1]
             if len(parts) > 2:
                 result['database_date'] = parts[2]
+    except ContainerCleanupError:
+        raise
     except (OSError, ContainerError, subprocess.TimeoutExpired):
         pass
     try:
@@ -51,6 +53,8 @@ def scan_clamav(sample):
                                scan.stdout.strip() or 'Unexpected ClamAV result.')[:4000]
     except subprocess.TimeoutExpired:
         result.update(status='error', error='ClamAV scan timed out (180 seconds).')
+    except ContainerCleanupError:
+        raise
     except (OSError, ContainerError) as exc:
         result.update(status='error', error=str(exc))
     return result
