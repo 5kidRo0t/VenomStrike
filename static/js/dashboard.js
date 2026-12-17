@@ -149,3 +149,10 @@ document.querySelectorAll(".hash-copy").forEach(button => {
         }
     });
 });
+
+document.querySelectorAll('.queue-cancel-form').forEach(form => form.addEventListener('submit', event => {
+  if (!window.confirm('Cancel this analysis? Any saved reports and verified archives will remain.')) event.preventDefault();
+}));
+document.querySelectorAll('.queue-remove-form').forEach(form => form.addEventListener('submit', event => {
+  if (!window.confirm('Remove this queue entry and its remaining upload? Stored sample reports will remain.')) event.preventDefault();
+}));

@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}{{ filename }} — VenomStrike{% endblock %}
+{% block content %}
+<div class="sample-detail report-reader">
+  <nav class="detail-nav"><a class="detail-back" href="{{ url_for('sample_detail',sha256=sha256) }}">‹ Back to sample</a><span>Read-only report</span></nav>
+  <section class="panel reader-panel">
+    <div class="reader-toolbar"><div><h1>{{ filename }}</h1><span class="muted small">{{ '{:,}'.format(size) }} bytes · Page {{ page }} of {{ pages }}</span></div><div class="reader-buttons">
+      {% if page > 1 %}<a class="secondary" href="{{ url_for('view_report',sha256=sha256,report_id=report_id,page=page-1) }}">‹ Previous</a>{% endif %}
+      {% if page < pages %}<a class="secondary" href="{{ url_for('view_report',sha256=sha256,report_id=report_id,page=page+1) }}">Next ›</a>{% endif %}
+    </div></div>
+    <pre class="reader-text" tabindex="0">{{ content }}</pre>
+    {% if pages > 1 %}<p class="muted small reader-note">Reports are displayed in 128 KiB chunks. A line or character may continue on the next page.</p>{% endif %}
+  </section>
+</div>
+{% endblock %}

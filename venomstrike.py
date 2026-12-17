@@ -25,6 +25,7 @@ import tempfile
 import time
 import signal
 import secrets
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 from flask import Flask, render_template, request
@@ -39,7 +40,7 @@ from modules.cape_api import (
     wait_for_analysis
 )
 from modules.cape_parser import process_report, CapeParserError
-from modules.sample_repository import get_dashboard_samples, get_statistics, get_sample
+from modules.sample_repository import get_dashboard_samples, get_statistics, get_sample, get_samples
 from modules.cape_manager import (cape_session, CapeManagerError, session, check_cape_availability)
 from modules.queue_manager import AnalysisQueue
 from modules.archive_manager import archive_sample, verify_archive
@@ -47,8 +48,13 @@ from modules.clamav_scanner import scan_clamav
 from modules.container_manager import (check_speakeasy_availability, check_image_availability, run_isolated, ContainerError, STATIC_IMAGE, PE_IMAGE, CLAM_IMAGE, INPUT)
 from modules.speakeasy_scanner import scan_speakeasy
 from modules.deletion_manager import delete_samples, DeletionConflict
-from flask import abort, redirect, url_for
+from flask import abort, redirect, url_for, send_file, make_response
 from threading import RLock
+from modules.cancellation import checkpoint, AnalysisCancelled
+from modules.container_manager import recover_containers, ContainerCleanupError
+from modules.sample_view import build_view, read_projection, project_cape
+from modules.artifact_manager import preserve_artifacts
+from modules.cape_parser import load_report
 storage_lock = RLock()
 
 
@@ -125,6 +131,8 @@ csrf_token = secrets.token_urlsafe(32)
 
 @app.context_processor
 def inject_token():
+    if request.endpoint != 'index':
+        return {"csrf_token": csrf_token}
     available, reason = check_cape_availability()
     emu_available, emu_reason = check_speakeasy_availability()
     return {"speakeasy_available": emu_available, "speakeasy_reason": emu_reason,
@@ -258,6 +266,7 @@ def stop_process(process):
 def analyze_with_hextopsy(sample, output_dir, previous=None):
     results = dict(previous or {})
     for tool, command in TOOLS.items():
+        checkpoint()
         if results.get(tool) == 'COMPLETED' and (output_dir / REPORTS[tool]).is_file():
             continue
         status, exit_code, stdout_data, stderr_data = 'ERROR', None, '', ''
@@ -268,6 +277,8 @@ def analyze_with_hextopsy(sample, output_dir, previous=None):
             status = 'COMPLETED' if exit_code == 0 else 'ERROR'
         except subprocess.TimeoutExpired:
             status = 'TIMEOUT'
+        except ContainerCleanupError:
+            raise
         except (ContainerError, OSError) as exc:
             stderr_data = str(exc)
             if 'output limit' in stderr_data:
@@ -311,6 +322,7 @@ def scan_with_yara_binary(yara_rules_folder, target_file):
     failed = False
 
     for rule_file in yara_rules_folder.iterdir():
+        checkpoint()
         if rule_file.suffix.lower() not in (".yara", ".yar"):
             continue
 
@@ -330,6 +342,8 @@ def scan_with_yara_binary(yara_rules_folder, target_file):
             failed = True
             matches.append(f"TIMEOUT [{rule_file.name}]")
 
+        except ContainerCleanupError:
+            raise
         except (OSError, ContainerError) as error:
             failed = True
             matches.append(f"ERROR [{rule_file.name}]: {error}")
@@ -379,7 +393,28 @@ def collect_cape_report(task_id, output_dir, sha256_hash):
     return report_path
 
 
-def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
+def analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at=None):
+    try:
+        return _analyze_sample(sample_path, use_cape, use_speakeasy, created_at)
+    except AnalysisCancelled:
+        # Keep any verified archive and reports already written. Do not mark completed
+        # cached stages as cancelled, and never register an unarchived raw sample.
+        digest, _, _ = calculate_hashes(sample_path)
+        path = malware_info / digest / 'metadata.json'
+        with storage_lock:
+            data = get_sample(digest)
+            if data:
+                for key in ('static_status','cape_status','speakeasy_status'):
+                    if data.get(key) in ('pending','running','submitted','failed'):
+                        data[key] = 'cancelled'
+                if data.get('cape_cleanup_status') == 'pending':
+                    data['cape_cleanup_status'] = 'retained'
+                write_json_report(path, data)
+        raise
+
+
+def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at=None):
+    checkpoint()
     sample = Path(sample_path).resolve()
     if not sample.is_file():
         raise FileNotFoundError("Sample file not found.")
@@ -389,6 +424,7 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
         session.authorize()
 
     for image in (STATIC_IMAGE, PE_IMAGE, CLAM_IMAGE):
+        checkpoint()
         available, reason = check_image_availability(image)
         if not available:
             raise ContainerError(reason)
@@ -401,6 +437,7 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
         metadata = {
             "sha256": sha256_hash, "sha512": sha512_hash, "md5": md5_hash,
             "filename": sample.name, "size": sample.stat().st_size,
+            "created_at": created_at or datetime.now(timezone.utc).isoformat(),
             "static_status": "pending", "cape_status": "pending", "cape_task_id": None
         }
         if metadata_path.is_file():
@@ -423,6 +460,7 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
         write_json_report(metadata_path, metadata)
         register_hashes(sha256_hash, sha512_hash)
 
+    checkpoint()
     # Refresh the local signature result on every submission, even cached analyses.
     metadata["clamav"] = scan_clamav(sample)
     write_json_report(metadata_path, metadata)
@@ -442,6 +480,10 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
                 and all(value == "COMPLETED" for value in results.values())
                 and status == "COMPLETED" else "partial")
             write_json_report(metadata_path, metadata)
+        except AnalysisCancelled:
+            metadata["static_status"] = "cancelled"
+            write_json_report(metadata_path, metadata)
+            raise
         except Exception:
             metadata["static_status"] = "failed"
             write_json_report(metadata_path, metadata)
@@ -451,6 +493,7 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
         metadata["static_status"] = "partial"
         write_json_report(metadata_path, metadata)
 
+    checkpoint()
     if use_speakeasy:
         metadata["speakeasy_status"] = "running"
         metadata.pop("speakeasy_error", None)
@@ -461,16 +504,22 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
                 raise ValueError("Speakeasy supports x86/x64 PE files only.")
             metadata["speakeasy_summary"] = scan_speakeasy(sample, output_dir, write_json_report)
             metadata["speakeasy_status"] = "reported"
+        except (AnalysisCancelled, ContainerCleanupError):
+            raise
         except Exception as error:
             metadata["speakeasy_status"] = "failed"
             metadata["speakeasy_error"] = str(error)
         write_json_report(metadata_path, metadata)
 
-    if not use_cape or metadata.get("cape_status") == "reported":
+    checkpoint()
+    if not use_cape or (metadata.get("cape_status") == "reported" and metadata.get("cape_cleanup_status") == "completed"):
         write_json_report(metadata_path, metadata)
         return metadata
 
     try:
+        metadata["cape_cleanup_status"] = "pending"
+        metadata["cape_evidence_status"] = "pending"
+        write_json_report(metadata_path, metadata)
         with cape_session() as request_cleanup:
             task_id = find_existing_analysis(sha256_hash)
             metadata["cape_task_id"] = task_id
@@ -483,6 +532,11 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
                 wait_for_analysis(task_id)
             report_path = collect_cape_report(task_id, output_dir, sha256_hash)
             metadata["cape_summary"] = process_report(report_path, output_dir)
+            checkpoint()
+            metadata["artifact_archives"] = preserve_artifacts(load_report(report_path), task_id, output_dir)
+            preservation_failed = any(entry.get('status') not in ('verified', 'skipped') for entry in metadata["artifact_archives"].values())
+            preservation_limited = any(entry.get('status') == 'skipped' for entry in metadata["artifact_archives"].values())
+            metadata["cape_evidence_status"] = "partial" if preservation_failed else "limited" if preservation_limited else "verified"
             metadata["cape_status"] = "reported"
             metadata.pop("cape_error", None)
             metadata["cape_cleanup_status"] = "pending"
@@ -490,9 +544,34 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False):
             with metadata_path.open(encoding="utf-8") as file:
                 if json.load(file) != metadata:
                     raise OSError("Saved metadata verification failed")
-            request_cleanup()
-        metadata["cape_cleanup_status"] = "completed"
-    except (CapeAPIError, CapeParserError, CapeManagerError, OSError) as error:
+            unresolved = any(other['sha256'] != sha256_hash and other.get('cape_cleanup_status') in
+                             ('retained','pending','failed_or_unconfirmed') and other.get('cape_evidence_status') not in ('verified','limited') for other in get_samples())
+            if preservation_failed or unresolved:
+                metadata["cape_cleanup_status"] = "retained"
+                metadata["cape_error"] = ("Some evidence could not be archived. CAPE data was retained; check the local payload API, archive verification and storage limits." if preservation_failed else "Another sample has unresolved CAPE evidence. Global cleanup was skipped.")
+                write_json_report(metadata_path, metadata)
+            else:
+                checkpoint()
+                request_cleanup()
+        if not preservation_failed and not unresolved:
+            metadata["cape_cleanup_status"] = "completed"
+            # The existing global cleaner also removed evidence from earlier
+            # fully archived tasks that were explicitly retained for another task.
+            with storage_lock:
+                for other in get_samples():
+                    if other['sha256'] != sha256_hash and other.get('cape_cleanup_status') == 'retained' and other.get('cape_evidence_status') in ('verified','limited'):
+                        other['cape_cleanup_status'] = 'completed'
+                        other.pop('cape_error', None)
+                        write_json_report(malware_info / other['sha256'] / 'metadata.json', other)
+    except AnalysisCancelled:
+        metadata["cape_status"] = "cancelled"
+        metadata["cape_cleanup_status"] = "retained"
+        raise
+    except CapeManagerError as error:
+        metadata["cape_cleanup_status"] = "failed_or_unconfirmed"
+        metadata["cape_error"] = str(error)
+        raise ContainerCleanupError("CAPE supervisor state not confirmed: " + str(error)) from error
+    except (CapeAPIError, CapeParserError, OSError) as error:
         if metadata.get("cape_cleanup_status") == "pending":
             metadata["cape_cleanup_status"] = "failed_or_unconfirmed"
         else:
@@ -542,31 +621,221 @@ def index():
 
     # Active samples must not be deleted while the worker is using them.
     active = {job["sha256"] for job in jobs
-              if job.get("sha256") and job["status"] in ("pending", "running")}
+              if job.get("sha256") and job["status"] in ("pending", "running", "cancelling")}
     selected = request.args.get("job")
     return render_template(
         "index.html", jobs=jobs, active_hashes=active, stored_hashes=stored_hashes,
-        active_count=sum(job["status"] in ("pending", "running") for job in jobs),
+        active_count=sum(job["status"] in ("pending", "running", "cancelling") for job in jobs),
         samples=samples[start:start + per_page], statistics=statistics,
         query=query, verdict=verdict, matched=matched, per_page=per_page,
         page=page, pages=pages, start=start, selected_job=selected,
-        message=request.args.get("message")
+        message=request.args.get("message"), queue_blocked=analysis_queue.blocked if analysis_queue else None
     )
+
+
+def open_original_archive(sha256, sample):
+    """Open only the existing verified ZIP; never extract or move its contents."""
+    if not re.fullmatch(r"[a-f0-9]{64}", sha256) or not isinstance(sample, dict):
+        raise FileNotFoundError("Sample unavailable")
+    archive = sample.get("archive")
+    filename = sha256 + ".zip"
+    if (sample.get("sha256") != sha256 or not isinstance(archive, dict)
+            or archive.get("filename") != filename
+            or archive.get("status") != "verified"
+            or archive.get("encryption") != "AES-256"):
+        raise FileNotFoundError("Verified archive unavailable")
+
+    # Open only fixed path components, relative to directory descriptors.
+    # Do not follow symlinks or accept a path originating in a form or report.
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root_fd = os.open(malware_info, directory_flags)
+    try:
+        folder_fd = os.open(sha256, directory_flags, dir_fd=root_fd)
+        try:
+            if any(os.fstat(fd).st_uid != os.getuid() for fd in (root_fd, folder_fd)):
+                raise PermissionError("Unsafe sample archive directory")
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=folder_fd)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_size <= 0):
+                    raise PermissionError("Unsafe sample archive")
+                stream = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            return stream, info.st_size
+        finally:
+            os.close(folder_fd)
+    finally:
+        os.close(root_fd)
+
+
+@app.route("/sample/<sha256>/download", methods=["POST"])
+def download_sample_zip(sha256):
+    if (os.geteuid() == 0 or request.host != "127.0.0.1:8080"
+            or request.remote_addr != "127.0.0.1"
+            or not secrets.compare_digest(request.form.get("csrf_token", "").encode("utf-8"), csrf_token.encode("ascii"))):
+        abort(403)
+
+    with storage_lock:
+        sample = get_sample(sha256)
+        try:
+            stream, size = open_original_archive(sha256, sample)
+        except OSError:
+            abort(404)
+        try:
+            response = send_file(stream, as_attachment=True,
+                                 download_name=sha256 + ".zip",
+                                 mimetype="application/zip", conditional=False,
+                                 etag=False, max_age=0)
+            response.content_length = size
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Cache-Control"] = "no-store"
+            response.call_on_close(stream.close)
+            return response
+        except BaseException:
+            stream.close()
+            raise
 
 
 @app.route("/sample/<sha256>")
 def sample_detail(sha256):
     with storage_lock:
         result = get_sample(sha256)
-    if result is None:
+        if result is None:
+            abort(404)
+        directory = malware_info / sha256
+        view = build_view(result, directory, {**REPORTS, 'yara':'yara.txt', 'dynamic':'cape.json', 'emulation':'speakeasy.json'})
+        try:
+            archive_stream, _ = open_original_archive(sha256, result)
+            archive_stream.close()
+            archive_available = True
+        except OSError:
+            archive_available = False
+    return render_template("sample.html", result=result, view=view,
+                           archive_available=archive_available)
+
+
+@app.route("/sample/<sha256>/report/<report_id>")
+def view_report(sha256, report_id):
+    report_names = {**REPORTS, 'yara':'yara.txt', 'dynamic':'cape.json', 'emulation':'speakeasy.json'}
+    filename = report_names.get(report_id)
+    if filename is None or get_sample(sha256) is None:
         abort(404)
-    return render_template("sample.html", result=result)
+    path = malware_info / sha256 / filename
+    if path.is_symlink() or not path.is_file():
+        abort(404)
+    chunk = 128 * 1024
+    try:
+        with path.open('rb') as stream:
+            size = os.fstat(stream.fileno()).st_size
+            pages = max(1, (size + chunk - 1) // chunk)
+            page = min(pages, max(1, request.args.get('page', 1, type=int)))
+            stream.seek((page - 1) * chunk)
+            content = stream.read(chunk).decode('utf-8', errors='replace')
+    except OSError:
+        abort(404)
+    response = make_response(render_template('report.html', sha256=sha256, filename=filename,
+        report_id=report_id, content=content, page=page, pages=pages, size=size))
+    response.headers['Content-Security-Policy'] = "default-src 'self'; object-src 'none'; base-uri 'none'"
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
+
+
+def _open_payload_zip(sha256, digest):
+    """Open a fixed, regular ZIP from this repository without symlinks."""
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fds = []
+    try:
+        fds.append(os.open(malware_info, directory_flags))
+        for component in (sha256, 'artifacts'):
+            fds.append(os.open(component, directory_flags, dir_fd=fds[-1]))
+        if any(os.fstat(fd).st_uid != os.getuid() for fd in fds):
+            raise PermissionError("Unsafe payload archive directory")
+        fd = os.open(digest + '.zip', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1])
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size <= 0:
+                raise PermissionError("Unsafe payload archive")
+            return os.fdopen(fd, 'rb'), info.st_size
+        except BaseException:
+            os.close(fd)
+            raise
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+@app.route("/sample/<sha256>/artifact/<digest>", methods=["POST"])
+def download_artifact(sha256, digest):
+    if (os.geteuid() == 0 or request.host != "127.0.0.1:8080"
+            or request.remote_addr != "127.0.0.1"
+            or not secrets.compare_digest(request.form.get("csrf_token", "").encode("utf-8"), csrf_token.encode("ascii"))):
+        abort(403)
+    if not re.fullmatch(r'[a-f0-9]{64}', digest) or not re.fullmatch(r'[a-f0-9]{64}', sha256):
+        abort(404)
+    with storage_lock:
+        sample = get_sample(sha256)
+        if not sample:
+            abort(404)
+        manifest = sample.get('artifact_archives') or {}
+        entry = manifest.get(digest) if isinstance(manifest, dict) else None
+        if not isinstance(entry, dict) or entry.get('status') != 'verified':
+            abort(404)
+        # New manifests explicitly identify verified payloads. For earlier
+        # archives, confirm that CAPE listed that digest as a payload.
+        if entry.get('kind') != 'payload':
+            if entry.get('kind') is not None:
+                abort(404)
+            projection = read_projection(malware_info / sha256, 'cape.json', project_cape, [])
+            if not any(item.get('kind') == 'Payload' and item.get('sha256') == digest
+                       for item in projection.get('artifacts', [])):
+                abort(404)
+        try:
+            stream, size = _open_payload_zip(sha256, digest)
+        except OSError:
+            abort(404)
+        try:
+            response = send_file(stream, as_attachment=True, download_name=digest + '.zip',
+                                 mimetype='application/zip', conditional=False, etag=False, max_age=0)
+            response.content_length = size
+            response.headers['X-Content-Type-Options'] = 'nosniff'
+            response.headers['Cache-Control'] = 'no-store'
+            response.call_on_close(stream.close)
+            return response
+        except BaseException:
+            stream.close()
+            raise
+
+
+@app.route("/queue/<job_id>/<action>", methods=["POST"])
+def manage_job(job_id, action):
+    if os.geteuid() == 0 or request.host != "127.0.0.1:8080" or not secrets.compare_digest(request.form.get("csrf_token", ""), csrf_token):
+        abort(403)
+    if not analysis_queue or not re.fullmatch(r'[a-f0-9]{32}', job_id):
+        abort(404)
+    try:
+        if action == 'cancel':
+            state = analysis_queue.cancel(job_id)
+            message = 'Cancellation requested. Refresh to see when cleanup finishes.' if state == 'cancelling' else 'Pending analysis cancelled.'
+        elif action == 'remove':
+            analysis_queue.remove_job(job_id)
+            message = 'Queue entry removed. Stored sample reports were not deleted.'
+        else:
+            abort(404)
+    except (OSError, ValueError, RuntimeError) as error:
+        return redirect(url_for('index', job=job_id, message=str(error)), code=303)
+    return redirect(url_for('index', job=job_id, message=message), code=303)
 
 
 @app.route("/delete", methods=["POST"])
 def delete_selected():
     if os.geteuid() == 0 or request.host != "127.0.0.1:8080" or not secrets.compare_digest(request.form.get("csrf_token", ""), csrf_token):
         return "Forbidden", 403
+    if analysis_queue is None or analysis_queue.blocked:
+        return "Queue unavailable or cleanup unconfirmed.", 409
     if request.form.get("confirmed") != "yes":
         return "Confirmation required", 400
     try:
@@ -628,9 +897,8 @@ def submit_sample():
 
             print(f"[VenomStrike] Sample received: {filename}")
 
-            # CAPE jobs validate the PE in the worker after authorization.
-            if mode not in ("cape", "full"):
-                inspect_pe(sample_path)
+            # All validation is serialized in the worker, so cancellation/cleanup
+            # cannot race with a second container launched by a request thread.
             job = analysis_queue.enqueue(sample_path, filename, mode)
             return redirect(url_for("index", job=job), code=303)
 
@@ -675,14 +943,14 @@ def main():
         print("[ERROR] Run VenomStrike without sudo.", file=sys.stderr)
         return 1
     os.umask(0o077)
-    analysis_queue = AnalysisQueue(script / "Queue", analyze_sample, verify_queued_archive)
+    analysis_queue = AnalysisQueue(script / "Queue", analyze_sample, verify_queued_archive, recover=recover_containers)
     signal.signal(signal.SIGTERM, handle_shutdown_signal)
     try:
         print("[VenomStrike] http://127.0.0.1:8080/ (CAPE on demand)")
         app.run(host="127.0.0.1", port=8080, debug=False,
                 use_reloader=False, threaded=True)
     except KeyboardInterrupt:
-        print("[VenomStrike] Shutdown requested. Waiting for current analysis...")
+        print("[VenomStrike] Shutdown requested. Cancelling current analysis and waiting for cleanup...")
     finally:
         analysis_queue.close()
         try:

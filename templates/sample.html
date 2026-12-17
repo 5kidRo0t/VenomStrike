@@ -1,42 +1,170 @@
 {% extends "base.html" %}
 {% block title %}{{ result.filename }} — VenomStrike{% endblock %}
 {% block content %}
-<div class="report-page">
-  <a class="back-link" href="{{ url_for('index') }}">‹ Back to dashboard</a>
-  <h2 class="report-title">{{ result.filename }}</h2>
-{% if result is defined and result %}
-{% set cape = result.get('cape_summary') or {} %}
-{% set fi = cape.get('file_information') or {} %}
-{% set det = cape.get('detections', {}) %}
-{% set stats = cape.get('statistics') or {} %}
-{% if det is mapping %}{% set families = det.get('families') or [] %}{% else %}{% set families = det | selectattr('family', 'defined') | map(attribute='family') | unique | list %}{% endif %}
-<section><h2>File information</h2><dl>
-{% for key,label in [('filename','Filename'),('size','Size (bytes)'),('md5','MD5'),('sha256','SHA256'),('sha512','SHA512')] %}<dt>{{ label }}</dt><dd><code>{{ result.get(key, 'Unavailable') }}</code></dd>{% endfor %}
 {% set pe = result.get('pe') or {} %}
-<dt>File type</dt><dd>{{ fi.get('type') or cape.get('file_type') or ([pe.get('format'), pe.get('type'), pe.get('architecture')] | select | join(' ')) or 'Unavailable' }}</dd>
-</dl></section>
-<div class="grid"><section><h2>Static analysis</h2><p class="metric">{{ result.get('static_status','Unknown') }}</p><table><thead><tr><th>Tool</th><th>Status</th></tr></thead><tbody>{% for tool,status in (result.get('hextopsy') or {}).items() %}<tr><td>{{ tool }}</td><td>{{ status }}</td></tr>{% endfor %}</tbody></table></section>
-<section><h2>CAPE Sandbox</h2><p class="metric">{{ result.get('cape_status','Unknown') }}</p><dl><dt>Cleanup</dt><dd>{{ result.get("cape_cleanup_status", "Not requested") }}</dd><dt>Task ID</dt><dd>{{ result.get('cape_task_id') or 'Unavailable' }}</dd></dl>{% if result.get('cape_error') %}<p class="error">{{ result.cape_error }}</p>{% endif %}</section></div>
-<section><h2>Speakeasy emulation</h2><p class="metric">{{ result.get('speakeasy_status','not_requested') }}</p>
-{% if result.get('speakeasy_error') %}<p class="error">{{ result.speakeasy_error }}</p>{% endif %}
-{% if result.get('speakeasy_summary') %}<dl><dt>Report fields</dt><dd>{{ result.speakeasy_summary.top_level_fields | join(', ') }}</dd><dt>Report bytes</dt><dd>{{ result.speakeasy_summary.report_bytes }}</dd></dl><p class="muted">Raw report: Malware_Info/{{ result.sha256 }}/speakeasy.json</p>{% endif %}</section>
-{% set av = result.get('clamav') or {} %}
-<section><h2>Local ClamAV</h2>
-{% set av_status = av.get('status', 'not_scanned') %}
-<p class="metric{% if av_status in ['detected','error'] %} error{% endif %}">{{ {'detected':'Detected — malicious according to ClamAV','undetected':'Undetected','error':'Scan error','unavailable':'Unavailable','not_scanned':'Not scanned'}.get(av_status, 'Unknown') }}</p>
-<dl><dt>Signatures</dt><dd>{% for signature in av.get('signatures') or [] %}<div><code>{{ signature }}</code></div>{% else %}No signature reported{% endfor %}</dd>
-<dt>Engine version</dt><dd>{{ av.get('engine_version') or 'Unavailable' }}</dd>
-<dt>Database version</dt><dd>{{ av.get('database_version') or 'Unavailable' }}</dd>
-<dt>Database date</dt><dd>{{ av.get('database_date') or 'Unavailable' }}</dd>
-<dt>Scan date (UTC)</dt><dd>{{ av.get('scan_date') or 'Unavailable' }}</dd></dl>
-{% if av.get('error') %}<p class="error">{{ av.error }}</p>{% endif %}
-{% if av_status == 'undetected' %}<p class="muted">No detection does not guarantee that the sample is safe.</p>{% endif %}
-</section>
-<section><h2>Local YARA</h2><p>{{ result.get('yara_status','Unknown') }}</p>{% for match in result.get('yara_matches') or [] %}<pre>{{ match }}</pre>{% else %}<p class="muted">No matches available.</p>{% endfor %}</section>
-{% if cape %}
-{% set d = det if det is mapping else cape %}
-<section><h2>CAPE preliminary results</h2><dl><dt>Verdict</dt><dd>{{ d.get('malstatus') or 'Unavailable' }}</dd><dt>Score</dt><dd>{{ d.get('malscore') if d.get('malscore') is not none else 'Unavailable' }}</dd><dt>Families</dt><dd>{{ families | join(', ') or 'No family reported' }}</dd><dt>Signatures</dt><dd>{{ stats.get('signatures', cape.get('signature_count','Unavailable')) }}</dd><dt>Dropped files</dt><dd>{{ stats.get('dropped_files', cape.get('dropped_count','Unavailable')) }}</dd></dl></section>
-{% endif %}{% endif %}
-
+{% set cape = result.get('cape_summary') or {} %}
+{% set file_info = cape.get('file_information') or {} %}
+{% set score = view.risk.score %}
+{% set emu = view.emulation %}
+{% macro metric(label, value, tone='') -%}
+<div class="detail-metric {{ tone }}"><span>{{ label }}</span><strong>{{ value if value is not none else '—' }}</strong></div>
+{%- endmacro %}
+{% macro hashrow(label, value) -%}
+{% if value %}<div class="detail-hash"><span>{{ label }}</span><code>{{ value }}</code><button type="button" class="secondary copy-value" data-copy="{{ value }}" aria-label="Copy {{ label }}">Copy</button></div>{% endif %}
+{%- endmacro %}
+{% macro metric_table(data, labels) -%}
+<div class="data-grid">{% for k,v in data.items() if k in labels %}<div><span>{{ labels[k] }}</span><strong>{{ '{:,}'.format(v) }}</strong></div>{% endfor %}</div>
+{%- endmacro %}
+<div class="sample-detail">
+  <nav class="detail-nav"><a class="detail-back" href="{{ url_for('index') }}">‹ Back to dashboard</a><span>Sample analysis</span></nav>
+  <div class="detail-hero panel {{ view.verdict }}">
+    <div class="detail-identity">
+      <div class="file-icon"><span>{{ pe.get('type') or 'PE' }}</span></div>
+      <div><p class="detail-overline">SAMPLE REPORT</p><h1>{{ result.filename }}</h1><p class="detail-meta">{{ pe.get('format') or 'PE' }} · {{ pe.get('architecture') or 'Unknown architecture' }} · {{ '{:,.0f}'.format(result.size or 0) }} bytes {% if result.get('created_at') %} · Submitted {{ result.created_at[:19]|replace('T',' ') }} UTC{% endif %}</p></div>
+    </div>
+    <div class="verdict-box">
+      <div><span class="detail-overline">VERDICT</span><strong class="verdict-value">{{ view.verdict|capitalize }}</strong><div class="detail-family">{{ view.families|join(' · ') or 'No family identified' }}</div></div>
+      <div class="verdict-score"><span>Risk score</span><strong>{{ '%.1f'|format(score) if score is number else '—' }}<small>{% if score is number %}/10{% endif %}</small></strong>{% if view.risk.source %}<span>{{ view.risk.source }}</span>{% endif %}</div>
+    </div>
+  </div>
+  <div class="detail-metrics">
+    {{ metric('Antivirus detections', view.av_signatures|length if view.av.get('status') in ['detected','undetected'] else none, 'metric-danger' if view.av_signatures else '') }}
+    {{ metric('Behavioral signatures', view.stats.get('signatures'), 'metric-danger' if view.stats.get('signatures') else '') }}
+    {{ metric('Dropped files', view.stats.get('dropped_files')) }}
+    {{ metric('Extracted payloads', view.stats.get('payloads')) }}
+    {{ metric('Processes observed', view.stats.get('processes')) }}
+  </div>
+  {% for warning in view.warnings %}<p class="notice">{{ warning }}</p>{% endfor %}
+  {% if result.get('cape_error') %}<p class="notice">{{ result.cape_error }}</p>{% endif %}
+  {% if result.get('speakeasy_error') %}<p class="notice">{{ result.speakeasy_error }}</p>{% endif %}
+  <div class="detail-columns">
+    <div class="detail-main">
+      <section class="detail-panel panel">
+        <div class="detail-heading">
+          <h2>File information</h2>
+          {% if archive_available %}
+          <form method="post" action="{{ url_for('download_sample_zip', sha256=result.sha256) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="secondary" title="Save a copy of the original password-protected archive">Download ZIP</button>
+          </form>
+          {% else %}
+          <button type="button" class="secondary" disabled title="Verified sample archive unavailable">Download ZIP</button>
+          {% endif %}
+        </div>
+        <dl class="file-facts">
+          <dt>File type</dt><dd>{{ file_info.get('type') or ([pe.get('format'),pe.get('type'),pe.get('architecture')]|select|join(' ')) or 'Unavailable' }}</dd>
+          <dt>Submitted</dt><dd>{{ result.created_at[:19]|replace('T',' ') ~ ' UTC' if result.get('created_at') else 'Not recorded (legacy sample)' }}</dd>
+          <dt>PE timestamp</dt><dd>{{ pe.get('timestamp_utc') or 'Unavailable' }}</dd>
+          <dt>File size</dt><dd>{{ '{:,}'.format(result.size or 0) }} bytes</dd>
+        </dl>
+        <div class="hash-list">{{ hashrow('MD5',result.get('md5')) }}{{ hashrow('SHA256',result.get('sha256')) }}{{ hashrow('SHA512',result.get('sha512')) }}{{ hashrow('Imphash',pe.get('imphash')) }}</div>
+        {% if pe.get('sections') %}
+        <details class="detail-expand"><summary>PE sections <span>{{ pe.sections|length }}</span></summary>
+        <div class="table-wrap"><table class="detail-table"><thead><tr><th>Section</th><th>Raw size</th><th>Virtual size</th><th>Entropy</th></tr></thead><tbody>{% for s in pe.sections %}<tr><td><code>{{ s.name }}</code></td><td>{{ s.raw_size }}</td><td>{{ s.virtual_size }}</td><td>{{ s.entropy }}</td></tr>{% endfor %}</tbody></table></div></details>
+        {% endif %}
+        {% if view.risk.source == 'VenomStrike' %}
+        <details class="detail-expand"><summary>Risk score details</summary>
+          <p class="muted small">Local heuristic v{{ view.risk.version }} · not a probability of infection. Evidence is capped at 10.</p>
+          {% for evidence in view.risk.evidence %}<div class="api-row"><span>{{ evidence.label }}</span><strong>+{{ '%g'|format(evidence.points) }}</strong></div>{% else %}<p class="muted small">No risk indicators scored. This does not establish safety.</p>{% endfor %}
+          <p class="muted small">Available evidence: {{ view.risk.coverage|join(', ') or 'None' }}.</p>
+        </details>
+        {% endif %}
+      </section>
+      <section class="detail-panel panel">
+        <div class="detail-heading"><h2>Emulated execution</h2><span class="inline-status">{{ result.get('speakeasy_status','not requested')|replace('_',' ') }}</span></div>
+        {% if emu %}
+        <div class="data-grid emu-grid">
+          <div><span>API calls</span><strong>{{ '{:,}'.format(emu.api_calls) }}</strong></div>
+          <div><span>Instructions</span><strong>{{ '{:,}'.format(emu.instructions) }}</strong></div>
+          <div><span>Runtime</span><strong>{{ '%.1f s'|format(emu.runtime) if emu.runtime is number else '—' }}</strong></div>
+          <div><span>Execution runs</span><strong>{{ emu.runs }}</strong></div>
+        </div>
+        {% if emu.errors %}<div class="emulation-note"><strong>Execution limits / errors</strong>{% for error,count in emu.errors.items() %}<p>{{ error|replace('_',' ') }} ({{ count }})</p>{% endfor %}<small>Emulation results may be incomplete.</small></div>{% endif %}
+        {% if emu.top_api %}<details class="detail-expand"><summary>Most observed API events</summary>{% for api,count in emu.top_api %}<div class="api-row"><code>{{ api }}</code><span>{{ count }}</span></div>{% endfor %}</details>{% endif %}
+        {% if emu.events %}<details class="detail-expand"><summary>Recorded event types</summary>{% for event,count in emu.events.items() %}<div class="api-row"><span>{{ event|replace('_',' ') }}</span><strong>{{ count }}</strong></div>{% endfor %}</details>{% endif %}
+        {% else %}<p class="muted">No emulation report available.</p>{% endif %}
+      </section>
+      <section class="detail-panel panel">
+        <div class="detail-heading"><h2>Behavioral signatures</h2><span class="count-pill">{{ view.signatures|length }}</span></div>
+        {% if view.signatures %}
+        <div class="signature-list">
+        {% for sig in view.signatures[:6] %}
+        <div class="signature-row"><div><strong>{{ sig.name or 'Unnamed signature' }}</strong><p>{{ sig.description or 'No description' }}</p></div><span class="severity sev-{{ sig.severity }}">Severity {{ sig.severity if sig.severity is not none else '—' }}</span></div>
+        {% endfor %}
+        </div>
+        {% if view.signatures|length > 6 %}<details class="detail-expand"><summary>Show all {{ view.signatures|length }} signatures</summary>
+          {% for sig in view.signatures[6:] %}<div class="signature-row"><div><strong>{{ sig.name or 'Unnamed signature' }}</strong><p>{{ sig.description or 'No description' }}</p></div><span class="severity sev-{{ sig.severity }}">Severity {{ sig.severity if sig.severity is not none else '—' }}</span></div>{% endfor %}
+        </details>{% endif %}
+        {% else %}<p class="muted">{{ 'No signatures reported.' if result.get('cape_status') == 'reported' else 'Dynamic analysis not available.' }}</p>{% endif %}
+        {% if view.dynamic.get('techniques') %}<details class="detail-expand"><summary>MITRE ATT&amp;CK techniques <span>{{ view.dynamic.techniques|length }}</span></summary><div class="techniques">{% for t in view.dynamic.techniques %}<span>{{ t }}</span>{% endfor %}</div></details>{% endif %}
+      </section>
+      <section class="detail-panel panel">
+        <div class="detail-heading"><h2>System activity</h2>{% if view.dynamic.get('duration') is not none %}<span class="muted small">{{ view.dynamic.duration }} s</span>{% endif %}</div>
+        {% if view.dynamic.get('behavior') %}
+          {{ metric_table(view.dynamic.behavior, {'read_files':'Files read','write_files':'Files written','delete_files':'Files deleted','read_keys':'Registry reads','write_keys':'Registry writes','delete_keys':'Registry deletions','mutexes':'Mutexes','started_services':'Services started'}) }}
+          {% if view.dynamic.processes %}<details class="detail-expand"><summary>Observed processes <span>{{ view.dynamic.processes|length }}</span></summary><div class="table-wrap"><table class="detail-table"><thead><tr><th>Process</th><th>PID</th><th>Parent PID</th></tr></thead><tbody>{% for p in view.dynamic.processes %}<tr><td>{{ p.name }}</td><td>{{ p.pid if p.pid is not none else '—' }}</td><td>{{ p.parent if p.parent is not none else '—' }}</td></tr>{% endfor %}</tbody></table></div></details>{% endif %}
+        {% else %}<p class="muted">No monitored system activity available.</p>{% endif %}
+        <details class="detail-expand"><summary>Network activity</summary>{% if view.dynamic.get('network') %}{{ metric_table(view.dynamic.network, {'domains':'Domains','dns':'DNS requests','http':'HTTP requests','tcp':'TCP connections','udp':'UDP connections'}) }}{% else %}<p class="muted">No network data recorded. This does not establish that the sample has no network capability.</p>{% endif %}</details>
+      </section>
+      <section class="detail-panel panel artifacts-panel">
+        <div class="detail-heading"><h2>Extracted artifacts</h2><span class="count-pill">{{ view.dynamic.get('artifacts',[])|length }}</span></div>
+        {% if view.dynamic.get('artifacts') %}
+        {% set archive_count = view.dynamic.artifacts|selectattr('available')|list|length %}
+        <p class="muted small">{{ archive_count }} archived payloads · Dropped files are listed as metadata only. Downloads contain potentially malicious evidence in password-protected ZIPs.</p>
+        {% macro artifact_rows(entries) -%}{% for artifact in entries %}<tr>
+          <td class="artifact-info">
+            <span class="artifact-kind">{{ artifact.kind }}</span>
+            <strong class="artifact-name">{{ artifact.names|join(', ') or 'Name not reported' }}{% if artifact.name_source %} <span class="artifact-name-source" title="Reported metadata; filename not independently verified">· {{ artifact.name_source }}</span>{% endif %}</strong>
+            {% if artifact.alternative_name %}<span class="artifact-alias">PE original filename: {{ artifact.alternative_name }}</span>{% endif %}
+            {% if artifact.classification %}<span class="artifact-classification">{{ artifact.classification }}</span>{% endif %}
+            {% if artifact.type %}<span class="artifact-filetype">{{ artifact.type }}</span>{% elif not artifact.classification %}<span class="artifact-filetype">File type not reported</span>{% endif %}
+            <code class="artifact-hash">{{ artifact.sha256 }}</code>
+          </td>
+          <td>{{ '{:,}'.format(artifact.size) if artifact.size is not none else '—' }}<small> bytes</small></td>
+          <td>{% if artifact.available %}
+            <form method="post" action="{{ url_for('download_artifact',sha256=result.sha256,digest=artifact.sha256) }}">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="secondary small-button">Download ZIP</button>
+            </form>
+          {% elif artifact.archive_status == 'metadata_only' %}<span class="muted small">Metadata only</span>
+          {% elif artifact.archive_status == 'skipped' %}<span class="muted small" title="{{ artifact.archive_reason or '' }}">Size / count limit</span>
+          {% else %}<span class="muted small" title="{{ artifact.archive_reason or '' }}">Not archived</span>{% endif %}</td>
+        </tr>{% endfor %}{%- endmacro %}
+        <div class="table-wrap"><table class="detail-table artifact-table"><thead><tr><th>Artifact / SHA256</th><th>Size</th><th>Archive</th></tr></thead><tbody>{{ artifact_rows(view.dynamic.artifacts[:8]) }}</tbody></table></div>
+        {% if view.dynamic.artifacts|length > 8 %}<details class="detail-expand"><summary>Show remaining {{ view.dynamic.artifacts|length - 8 }} artifacts</summary><div class="table-wrap"><table class="detail-table artifact-table"><tbody>{{ artifact_rows(view.dynamic.artifacts[8:]) }}</tbody></table></div></details>{% endif %}
+        {% if not archive_count %}<p class="muted small">No downloadable payload archives are available. Previously cleaned analyses cannot restore missing binaries.</p>{% endif %}
+        {% else %}<p class="muted">No extracted artifact records available.</p>{% endif %}
+      </section>
+    </div>
+    <aside class="detail-side">
+      <section class="detail-panel panel detail-detection">
+        <div class="detail-heading"><h2>Detections</h2><span class="inline-status {{ 'bad' if view.av_signatures else 'good' if view.av.get('status') == 'undetected' else '' }}">{{ view.av.get('status','not scanned')|replace('_',' ') }}</span></div>
+        <h3>Antivirus signatures <span>{{ view.av_signatures|length }}</span></h3>
+        {% for sig in view.av_signatures %}<div class="av-signature"><code>{{ sig }}</code></div>{% else %}<p class="muted small">No antivirus signatures reported.</p>{% endfor %}
+        <details class="detail-expand"><summary>Scanner details</summary><dl class="compact-facts"><dt>Engine</dt><dd>{{ view.av.get('engine_version') or '—' }}</dd><dt>Database</dt><dd>{{ view.av.get('database_version') or '—' }}</dd><dt>Database date</dt><dd>{{ view.av.get('database_date') or '—' }}</dd><dt>Scan (UTC)</dt><dd>{{ view.av.get('scan_date') or '—' }}</dd></dl>{% if view.av.get('error') %}<p class="error">{{ view.av.error }}</p>{% endif %}</details>
+        <div class="subsection"><h3>YARA matches <span>{{ view.yara|length }}</span></h3>
+          {% for rule in view.yara %}<div class="yara-match"><code>{{ rule }}</code></div>{% else %}<p class="muted small">{{ 'No rule matches.' if result.get('yara_status') == 'COMPLETED' else 'No results available.' }}</p>{% endfor %}
+          <p class="small muted">Scan: {{ result.get('yara_status','Not scanned') }}</p>
+          {% if 'yara' in view.reports %}<a class="detail-textlink" href="{{ url_for('view_report',sha256=result.sha256,report_id='yara') }}">View rule scan report ›</a>{% endif %}
+        </div>
+      </section>
+      <section class="detail-panel panel">
+        <div class="detail-heading"><h2>Static analysis</h2><span class="inline-status {{ 'good' if result.get('static_status') == 'completed' else '' }}">{{ result.get('static_status','unknown') }}</span></div>
+        <div class="tool-reports">
+          {% for tool,label in [('binwalk','Binwalk'),('pecheck','PECheck'),('peframe','PEframe'),('exiftool','ExifTool'),('floss','FLOSS'),('strings','Strings')] %}
+            {% set status = (result.get('hextopsy') or {}).get(tool,'Not run') %}
+            {% if tool in view.reports %}<a href="{{ url_for('view_report',sha256=result.sha256,report_id=tool) }}" class="tool-report"><span class="report-symbol">≡</span><strong>{{ label }}</strong><span class="tool-status {{ 'good' if status == 'COMPLETED' else '' }}">{{ status|lower }}</span><span class="tool-arrow">›</span></a>
+            {% else %}<div class="tool-report unavailable-report"><span class="report-symbol">≡</span><strong>{{ label }}</strong><span class="tool-status">{{ status|lower }}</span></div>{% endif %}
+          {% endfor %}
+        </div>
+      </section>
+      <section class="detail-panel panel">
+        <h2>Analysis records</h2><dl class="compact-facts"><dt>Dynamic status</dt><dd>{{ result.get('cape_status','not requested')|replace('_',' ') }}</dd><dt>Sandbox cleanup</dt><dd>{{ result.get('cape_cleanup_status','not requested')|replace('_',' ') }}</dd></dl>
+        {% for key,label in [('dynamic','Full dynamic report'),('emulation','Full emulation report')] %}{% if key in view.reports %}<a class="tool-report raw-report" href="{{ url_for('view_report',sha256=result.sha256,report_id=key) }}"><span class="report-symbol">≡</span><strong>{{ label }}</strong><span class="tool-arrow">›</span></a>{% endif %}{% endfor %}
+      </section>
+    </aside>
+  </div>
+  <p class="detail-footer muted small">Preliminary classification based on reported detections and analysis coverage. No detection is not proof of safety.</p>
 </div>
 {% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='js/sample.js') }}" defer></script>{% endblock %}

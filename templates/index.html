@@ -98,7 +98,7 @@
             <strong>{{ sample.verdict|capitalize }}{% if sample.families %} · {{ sample.families|join(', ') }}{% endif %}</strong>
             <div class="tags">{% for tag in [sample.format, sample.architecture] + sample.tags if tag %}<span>{{ tag }}</span>{% endfor %}</div>
           </div>
-          <div class="score"><span>Score</span><strong>{{ '%.1f'|format(sample.score) if sample.score is not none else '—' }}</strong></div>
+          <div class="score" title="{{ sample.score_source or 'No available risk score' }}"><span>Score</span><strong>{{ '%.1f'|format(sample.score) if sample.score is not none else '—' }}</strong></div>
           <div class="sample-date" title="Last available scan date (UTC)">{{ sample.date[:10] or '—' }}<small>{{ sample.date[11:16] if sample.date else '' }}{% if sample.date %} UTC{% endif %}</small></div>
           <div class="row-actions">
             {% if sample.sha256 not in active_hashes %}<button type="button" class="delete-one icon-button" data-hash="{{ sample.sha256 }}" title="Delete sample" aria-label="Delete {{ sample.filename }}">×</button>{% endif %}
@@ -129,16 +129,26 @@
 
   <dialog id="queue-dialog" aria-labelledby="queue-title" data-open="{{ 'yes' if selected_job else 'no' }}">
     <div class="dialog-heading"><h2 id="queue-title">Analysis queue</h2><button type="button" class="secondary" id="close-queue" aria-label="Close queue">×</button></div>
-    <p class="muted">One sample at a time. {{ active_count }} active.</p>
+    <p class="muted">One sample at a time. {{ active_count }} active.</p>{% if queue_blocked %}<p class="error">{{ queue_blocked }}</p>{% endif %}
     <a class="refresh-link" href="{{ url_for('index', q=query, verdict=verdict, page=page, per_page=per_page, job=selected_job or 'queue') }}">Refresh status</a>
     <div class="queue-list">
       {% for job in jobs|reverse %}
       <article class="job{% if job.id == selected_job %} selected-job{% endif %}">
         <div><strong>{{ job.filename }}</strong><small>{{ {'static':'Static only','speakeasy':'Static + Speakeasy','cape':'Static + CAPE','full':'Full analysis'}.get(job.mode,job.mode) }}</small></div>
-        <span class="job-status {{ job.status }}">{% if job.status == 'running' %}<span class="spinner" aria-hidden="true"></span>{% endif %}{{ job.status }}</span>
-        <div class="row-actions">
-          {% if job.sha256 in stored_hashes and job.status not in ['pending','running'] %}<a class="report-link" href="{{ url_for('sample_detail', sha256=job.sha256) }}" aria-label="View report for {{ job.filename }}">›</a>{% endif %}
-          {% if job.sha256 and job.sha256 not in active_hashes and job.status not in ['pending','running'] %}<button type="button" class="delete-one icon-button" data-hash="{{ job.sha256 }}" aria-label="Delete {{ job.filename }}">×</button>{% endif %}
+        <span class="job-status {{ job.status }}">{% if job.status in ['running','cancelling'] %}<span class="spinner" aria-hidden="true"></span>{% endif %}{{ job.status }}</span>
+        <div class="job-actions">
+          {% if job.status in ['pending','running'] %}
+            <form method="post" action="{{ url_for('manage_job',job_id=job.id,action='cancel') }}" class="queue-cancel-form">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="danger queue-action">Cancel</button>
+            </form>
+          {% elif job.status != 'cancelling' %}
+            {% if job.sha256 in stored_hashes %}<a class="report-link" href="{{ url_for('sample_detail',sha256=job.sha256) }}" aria-label="View report for {{ job.filename }}">›</a>{% endif %}
+            <form method="post" action="{{ url_for('manage_job',job_id=job.id,action='remove') }}" class="queue-remove-form">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="secondary queue-action">Remove entry</button>
+            </form>
+          {% endif %}
         </div>
         {% if job.error %}<p class="error">{{ job.error }}</p>{% endif %}
       </article>
