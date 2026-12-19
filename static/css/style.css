@@ -380,3 +380,21 @@ dialog h2 {
 .shutdown-feedback{margin:14px 0 0;padding:10px 12px;border:1px solid #526653;border-radius:3px 8px 3px 8px;background:#111b13;overflow-wrap:anywhere}
 .shutdown-feedback.error{border-color:#a3454c;background:#241516;color:#ffc0c0}
 @media(max-width:980px){.toolbar{flex-wrap:wrap;gap:8px}.toolbar .search-form{flex-basis:100%}.toolbar .queue-button,.toolbar .shutdown-button{flex:1}}
+
+/* Individual analysis file storage controls */
+.stored-report{border:1px solid #354c3a;border-radius:3px 7px;background:#0b140e;min-width:0}
+.stored-report>.tool-report{border:0;border-bottom:1px solid #263c2c}
+.stored-report-name{display:grid;gap:3px;flex:1;min-width:0}
+.stored-report-name small{font-size:11px;color:#aab8a9;overflow-wrap:anywhere}
+.stored-file-size{font-size:11px;color:#b9c5b8;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.stored-report-actions{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 8px;flex-wrap:wrap}
+.stored-report-actions .stored-delete-form{margin-left:auto}
+.stored-delete-form{flex:none;margin:0}
+.delete-file-button{color:#ff9ba5;border-color:#75434a}
+.delete-file-button:hover:not(:disabled){color:#fff;border-color:#ff5969;background:#4b1721}
+.stored-report-name .large-file-name,.sample-archive .large-file-name,.reader-toolbar h1.large-file-name{color:#ff5969}
+.large-file-warning{color:#ff9ba5;font-size:11px;margin:0;flex:1;min-width:110px}
+.sample-archive{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px;margin-bottom:12px}
+.sample-archive-info{display:grid;gap:4px;min-width:0}
+.sample-archive-info code{font-size:11px;overflow-wrap:anywhere}
+.reader-storage-warning{padding:10px 20px;border-bottom:1px solid #57333a;background:#25131a}

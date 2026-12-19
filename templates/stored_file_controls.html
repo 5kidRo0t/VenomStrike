@@ -1,0 +1,15 @@
+{% macro delete_button(sha256, file_id, filename, csrf_token, can_delete, large=false) -%}
+<form method="post" class="stored-delete-form" action="{{ url_for('delete_stored_file', sha256=sha256, file_id=file_id) }}" data-delete-file="{{ filename }}"{% if large %} data-large-file="true"{% endif %}>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="confirmed" value="no">
+  <button type="submit" class="secondary small-button delete-file-button" aria-label="Delete {{ filename }}"{% if not can_delete %} disabled title="Wait for the analysis and cleanup to finish"{% endif %}>Delete</button>
+</form>
+{%- endmacro %}
+
+{% macro file_size(file) -%}
+<span class="stored-file-size">{{ '%.2f'|format(file.size / 1000000) }} MB · {{ '{:,}'.format(file.size) }} bytes</span>
+{%- endmacro %}
+
+{% macro large_warning() -%}
+<p class="large-file-warning">Over 5 MB. Consider deleting this file to free disk space.</p>
+{%- endmacro %}

@@ -1,6 +1,27 @@
 {% extends "base.html" %}
 {% block title %}{{ result.filename }} — VenomStrike{% endblock %}
 {% block content %}
+{% from 'stored_file_controls.html' import delete_button, file_size, large_warning %}
+{% macro stored_report(key, label, status=none) -%}
+  {% set file = stored_files.get(key) %}
+  {% if file %}
+  <div class="stored-report">
+    {% if key in view.reports %}
+    <a class="tool-report" href="{{ url_for('view_report',sha256=result.sha256,report_id=key) }}">
+    {% else %}<div class="tool-report">{% endif %}
+      <span class="report-symbol">≡</span>
+      <span class="stored-report-name"><strong{% if file.large %} class="large-file-name"{% endif %}>{{ label }}</strong><small{% if file.large %} class="large-file-name"{% endif %}>{{ file.filename }}</small>{{ file_size(file) }}</span>
+      {% if status %}<span class="tool-status {{ 'good' if status == 'COMPLETED' else '' }}">{{ status|lower }}</span>{% endif %}
+      {% if key in view.reports %}<span class="tool-arrow">›</span></a>{% else %}</div>{% endif %}
+    <div class="stored-report-actions">
+      {% if file.large %}{{ large_warning() }}{% endif %}
+      {{ delete_button(result.sha256,key,file.filename,csrf_token,can_delete,file.large) }}
+    </div>
+  </div>
+  {% elif status is not none %}
+  <div class="tool-report unavailable-report"><span class="report-symbol">≡</span><strong>{{ label }}</strong><span class="tool-status">{{ status|lower }} · Report unavailable</span></div>
+  {% endif %}
+{%- endmacro %}
 {% set pe = result.get('pe') or {} %}
 {% set cape = result.get('cape_summary') or {} %}
 {% set file_info = cape.get('file_information') or {} %}
@@ -34,6 +55,7 @@
     {{ metric('Extracted payloads', view.stats.get('payloads')) }}
     {{ metric('Processes observed', view.stats.get('processes')) }}
   </div>
+  {% if message %}<p class="notice" role="status">{{ message }}</p>{% endif %}
   {% for warning in view.warnings %}<p class="notice">{{ warning }}</p>{% endfor %}
   {% if result.get('cape_error') %}<p class="notice">{{ result.cape_error }}</p>{% endif %}
   <div class="detail-columns">
@@ -57,6 +79,18 @@
           <dt>PE timestamp</dt><dd>{{ pe.get('timestamp_utc') or 'Unavailable' }}</dd>
           <dt>File size</dt><dd>{{ '{:,}'.format(result.size or 0) }} bytes</dd>
         </dl>
+        {% set archive_file = stored_files.get('sample_zip') %}
+        {% if archive_file %}
+        <div class="sample-archive stored-report">
+          <div class="sample-archive-info">
+            <strong{% if archive_file.large %} class="large-file-name"{% endif %}>Original sample ZIP</strong>
+            <code{% if archive_file.large %} class="large-file-name"{% endif %}>{{ archive_file.filename }}</code>
+            {{ file_size(archive_file) }}
+            {% if archive_file.large %}{{ large_warning() }}{% endif %}
+          </div>
+          {{ delete_button(result.sha256,'sample_zip',archive_file.filename,csrf_token,can_delete,archive_file.large) }}
+        </div>
+        {% endif %}
         <div class="hash-list">{{ hashrow('MD5',result.get('md5')) }}{{ hashrow('SHA256',result.get('sha256')) }}{{ hashrow('SHA512',result.get('sha512')) }}{{ hashrow('Imphash',pe.get('imphash')) }}</div>
         {% if pe.get('sections') %}
         <details class="detail-expand"><summary>PE sections <span>{{ pe.sections|length }}</span></summary>
@@ -149,7 +183,7 @@
         <div class="subsection"><h3>YARA matches <span>{{ view.yara|length }}</span></h3>
           {% for rule in view.yara %}<div class="yara-match"><code>{{ rule }}</code></div>{% else %}<p class="muted small">{{ 'No rule matches.' if result.get('yara_status') == 'COMPLETED' else 'No results available.' }}</p>{% endfor %}
           <p class="small muted">Scan: {{ result.get('yara_status','Not scanned') }}</p>
-          {% if 'yara' in view.reports %}<a class="detail-textlink" href="{{ url_for('view_report',sha256=result.sha256,report_id='yara') }}">View rule scan report ›</a>{% endif %}
+          {{ stored_report('yara','YARA report') }}
         </div>
       </section>
       <section class="detail-panel panel">
@@ -157,14 +191,18 @@
         <div class="tool-reports">
           {% for tool,label in [('binwalk','Binwalk'),('pecheck','PECheck'),('peframe','PEframe'),('exiftool','ExifTool'),('floss','FLOSS'),('strings','Strings')] %}
             {% set status = (result.get('hextopsy') or {}).get(tool,'Not run') %}
-            {% if tool in view.reports %}<a href="{{ url_for('view_report',sha256=result.sha256,report_id=tool) }}" class="tool-report"><span class="report-symbol">≡</span><strong>{{ label }}</strong><span class="tool-status {{ 'good' if status == 'COMPLETED' else '' }}">{{ status|lower }}</span><span class="tool-arrow">›</span></a>
-            {% else %}<div class="tool-report unavailable-report"><span class="report-symbol">≡</span><strong>{{ label }}</strong><span class="tool-status">{{ status|lower }}</span></div>{% endif %}
+            {{ stored_report(tool,label,status) }}
           {% endfor %}
         </div>
       </section>
       <section class="detail-panel panel">
         <h2>Analysis records</h2><dl class="compact-facts"><dt>Dynamic status</dt><dd>{{ result.get('cape_status','not requested')|replace('_',' ') }}</dd><dt>Sandbox cleanup</dt><dd>{{ result.get('cape_cleanup_status','not requested')|replace('_',' ') }}</dd></dl>
-        {% for key,label in [('dynamic','Full dynamic report'),('emulation','Full emulation report')] %}{% if key in view.reports %}<a class="tool-report raw-report" href="{{ url_for('view_report',sha256=result.sha256,report_id=key) }}"><span class="report-symbol">≡</span><strong>{{ label }}</strong><span class="tool-arrow">›</span></a>{% endif %}{% endfor %}
+        <div class="tool-reports">
+          {{ stored_report('dynamic','Full dynamic report') }}
+          {{ stored_report('dynamic_summary','CAPE summary') }}
+          {{ stored_report('emulation','Full emulation report' if 'emulation' in view.reports else 'Previous emulation file') }}
+          {{ stored_report('emulation_summary','Speakeasy summary') }}
+        </div>
       </section>
     </aside>
   </div>
