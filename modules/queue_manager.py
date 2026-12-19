@@ -9,7 +9,7 @@ import shutil
 import re
 from pathlib import Path
 from datetime import datetime, timezone
-from contextlib import closing
+from contextlib import closing, contextmanager
 from .cancellation import AnalysisCancelled, cancellation_scope
 from .container_manager import ContainerCleanupError
 
@@ -24,6 +24,7 @@ class AnalysisQueue:
     def __init__(self, root, analyze, verify_archive=None, recover=None):
         self.root = Path(root)
         self.pending = self.root / 'pending'
+        self.uploads = self.root / 'uploads'
         self.analyze = analyze
         self.verify_archive = verify_archive
         self.stop = threading.Event()
@@ -32,7 +33,7 @@ class AnalysisQueue:
         self.current_id = None
         self.current_cancel = None
         self.blocked = None
-        for path in (self.root, self.pending):
+        for path in (self.root, self.pending, self.uploads):
             path.mkdir(mode=0o700, exist_ok=True)
             if path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.getuid():
                 raise RuntimeError('Unsafe queue directory')
@@ -45,6 +46,7 @@ class AnalysisQueue:
                 raise RuntimeError('Unsafe queue database')
             if recover:
                 recover()
+            self.cleanup_uploads()
             with closing(self.connect()) as db, db:
                 db.execute('CREATE TABLE IF NOT EXISTS jobs (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, filename TEXT, mode TEXT, status TEXT, sha256 TEXT, error TEXT, created_at TEXT)')
                 if 'created_at' not in {row[1] for row in db.execute('PRAGMA table_info(jobs)')}:
@@ -57,6 +59,27 @@ class AnalysisQueue:
             raise
         self.thread = threading.Thread(target=self.run, name='analysis-worker')
         self.thread.start()
+
+    def cleanup_uploads(self):
+        # Only the private staging tree owned by this project, never /tmp or
+        # the pending queue (which may hold the only unarchived raw copy).
+        if self.uploads.is_symlink() or not self.uploads.is_dir() or self.uploads.stat().st_uid != os.getuid():
+            raise RuntimeError('Unsafe upload staging directory.')
+        for folder in self.uploads.iterdir():
+            if not re.fullmatch(r'upload-[0-9a-f]{32}', folder.name):
+                continue
+            if folder.is_symlink() or not folder.is_dir() or folder.stat().st_uid != os.getuid():
+                raise RuntimeError('Unsafe upload staging record.')
+            shutil.rmtree(folder)
+
+    @contextmanager
+    def upload_workspace(self):
+        folder = self.uploads / ('upload-' + uuid.uuid4().hex)
+        folder.mkdir(mode=0o700)
+        try:
+            yield folder
+        finally:
+            shutil.rmtree(folder)
 
     def connect(self):
         db = sqlite3.connect(self.db, timeout=30)
@@ -213,11 +236,22 @@ class AnalysisQueue:
             self.stop.set()
             self.wake.set()
 
-    def close(self):
+    def begin_shutdown_interrupting(self):
+        """Stop dequeuing and cooperatively interrupt the current analysis."""
         with self.guard:
             self.stop.set()
             if self.current_cancel is not None:
                 self.current_cancel.set()
             self.wake.set()
+
+    def close(self, recover=None):
+        self.begin_shutdown_interrupting()
         self.thread.join()
-        self.lock.close()
+        try:
+            # Still hold worker.lock: no other app instance may launch a
+            # container or upload while its tracked remnants are cleaned.
+            if recover:
+                recover()
+            self.cleanup_uploads()
+        finally:
+            self.lock.close()
