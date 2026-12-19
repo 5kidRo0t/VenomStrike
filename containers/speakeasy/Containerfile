@@ -1,11 +1,14 @@
-FROM docker.io/library/python:3.11-slim
+FROM docker.io/library/python:3.11-slim-trixie
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     HOME=/tmp
 
-RUN python -m pip install --no-cache-dir speakeasy-emulator
+ARG SPEAKEASY_SPEC=speakeasy-emulator>=2.0.0b1,<3
+RUN apt-get update -o APT::Update::Error-Mode=any && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
+
+RUN python -m pip --isolated install --index-url https://pypi.org/simple --no-cache-dir "$SPEAKEASY_SPEC" && python -m pip check
 
 WORKDIR /tmp
 

@@ -127,7 +127,8 @@ cd -- "$PROJECT"
 for f in venomstrike.py launch.sh requirements.txt containers/Containerfile.static \
          containers/Containerfile.pe containers/Containerfile.clamav \
          containers/speakeasy/Containerfile containers/inspect_pe.py \
-         modules/third_party/pecheck.py modules/container_manager.py static/images/logo.png; do
+         modules/third_party/pecheck.py modules/container_manager.py containers/versions.json \
+         modules/update_tools.py modules/image_update.py modules/engine_state.py static/images/logo.png; do
     [[ -f "$f" && ! -L "$f" ]] || die "Missing or unexpected project file: $f"
 done
 [[ -d modules/yar_rules && ! -L modules/yar_rules ]] || die "Missing YARA rules directory."
@@ -588,88 +589,11 @@ if ! freshclam_scheduled; then
     warn "No active FreshClam service/timer detected. Keep signatures updated with sudo freshclam or your distro's updater."
 fi
 
-# Build from minimal contexts: never send Malware_Info, Queue, private hashes,
-# rules, .venv or other project data into a container image/build context.
-stage="rootless container images"
-mkdir -p "$scratch/static/modules/third_party" "$scratch/pe" "$scratch/clamav" "$scratch/speakeasy"
-cp containers/Containerfile.static "$scratch/static/Containerfile"
-cp modules/third_party/pecheck.py "$scratch/static/modules/third_party/pecheck.py"
-cp containers/Containerfile.pe "$scratch/pe/Containerfile"
-cp containers/inspect_pe.py "$scratch/pe/inspect_pe.py"
-cp containers/Containerfile.clamav "$scratch/clamav/Containerfile"
-cp containers/speakeasy/Containerfile "$scratch/speakeasy/Containerfile"
-
-for image in static pe clamav speakeasy; do
-    say "Building localhost/venomstrike-$image:latest (as $user; cached layers may be reused)."
-    "${PODMAN[@]}" build --pull=missing --tag "localhost/venomstrike-$image:latest" \
-        --file "$scratch/$image/Containerfile" "$scratch/$image"
-done
-
-# Exercise THE SAME guarded run path used for actual analysis. No malware is
-# downloaded or tested. The project already applies network=none, seccomp,
-# read-only rootfs and verified cgroup limits; do not weaken these settings.
-stage="isolated analysis smoke tests"
-say "Testing the four images and their security limits with a harmless local text file."
-if command -v getenforce >/dev/null && [[ $(getenforce) == Enforcing ]]; then
-    warn "A bind-mount access error here may require explicit SELinux-aware mount handling in the backend, not disabling SELinux."
-fi
-"$PY" - "$scratch" <<'PY'
-from pathlib import Path
-import json
-import sys
-from modules.container_manager import (
-    STATIC_IMAGE, PE_IMAGE, CLAM_IMAGE, IMAGE, INPUT,
-    check_image_availability, run_isolated,
-)
-root = Path(sys.argv[1])
-sample = root / "safe-test.txt"
-sample.write_text("VenomStrike installer smoke test\n", encoding="ascii")
-
-def test(image, command, **kwargs):
-    available, reason = check_image_availability(image)
-    if not available:
-        raise RuntimeError(f"{image}: {reason}")
-    result = run_isolated(image, sample, command, **kwargs)
-    if result.returncode != 0:
-        raise RuntimeError(f"{image}: exit {result.returncode}\n{result.stderr[:4000]}\n{result.stdout[:2000]}")
-    return result.stdout
-
-test(STATIC_IMAGE, ["/bin/sh", "-ec",
-    'test -r /input/sample.exe; for tool in binwalk pecheck.py peframe exiftool floss strings; do command -v "$tool"; done; '
-    'python -c "import pefile, yara, pyasn1, pyzipper; from floss.main import main"'])
-print("[OK] Static analysis tools", flush=True)
-
-rules = root / "test-rules"
-rules.mkdir()
-(rules / "check.yar").write_text(
-    'rule VenomStrikeInstallerCheck { strings: $a = "VenomStrike installer smoke test" condition: $a }\n'
-)
-test(PE_IMAGE, ["python3", "-c", "import pefile"])
-# Execute the actual inspector as the same unprivileged user as production.
-# The harmless text file is deliberately not a PE: a JSON rejection is expected.
-output = test(PE_IMAGE, ["python3", "/opt/inspect_pe.py", INPUT])
-result = json.loads(output)
-if not isinstance(result, dict) or result.get("invalid") != "The submitted file is not a valid PE.":
-    raise RuntimeError("PE inspector did not reject the harmless non-PE test file as expected.")
-print("[OK] PE inspector executes and rejects non-PE input", flush=True)
-
-output = test(PE_IMAGE, ["yara", "/rules/check.yar", INPUT], rules=rules)
-if "VenomStrikeInstallerCheck" not in output:
-    raise RuntimeError("YARA did not match the harmless test string.")
-print("[OK] YARA rule matching", flush=True)
-
-output = test(CLAM_IMAGE, ["clamscan", "--no-summary", "--", INPUT],
-              timeout=180, memory_mb=4096, database="/var/lib/clamav")
-if f"{INPUT}: OK" not in output:
-    raise RuntimeError("ClamAV did not report the benign file as OK.")
-print("[OK] ClamAV engine and installed signatures", flush=True)
-
-output = test(IMAGE, ["speakeasy", "--help"], timeout=60)
-for flag in ("--no-auto-mount", "--limits-per-run-time", "--limits-total-time"):
-    if flag not in output:
-        raise RuntimeError(f"Speakeasy is missing a CLI option required by this VenomStrike release: {flag}")
-print("[OK] Speakeasy CLI", flush=True)
-PY
+# The installer and standalone updater use the same staged image build,
+# isolation smoke tests and atomic activation. FD 9 is the worker lock.
+stage="rootless container images and isolation tests"
+say "Building and verifying the analysis images (existing images are retained)."
+"$PY" -m modules.update_tools --lock-fd 9
 
 stage="desktop launcher"
 say "Registering VenomStrike in the desktop application's menu."

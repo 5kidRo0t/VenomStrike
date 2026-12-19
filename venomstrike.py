@@ -52,6 +52,7 @@ from flask import abort, redirect, url_for, send_file, make_response
 from threading import RLock
 from modules.cancellation import checkpoint, AnalysisCancelled
 from modules.container_manager import recover_containers, ContainerCleanupError, UnsupportedEmulationError
+from modules.engine_state import active_images, prepare_metadata
 from modules.sample_view import build_view, read_projection, project_cape
 from modules.artifact_manager import preserve_artifacts
 from modules.cape_parser import load_report
@@ -436,6 +437,7 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
         available, reason = check_image_availability(image)
         if not available:
             raise ContainerError(reason)
+    engines = active_images()
     pe_info = inspect_pe(sample)
     sha256_hash, sha512_hash, md5_hash = calculate_hashes(sample)
     output_dir = malware_info / sha256_hash
@@ -456,6 +458,7 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
             metadata.update(previous)
         metadata["archive"] = {"filename": archive_path.name, "encryption": "AES-256", "status": "verified"}
         metadata["pe"] = pe_info
+        prepare_metadata(metadata, engines)
         metadata.setdefault("speakeasy_status", "not_requested")
         if metadata.get("cape_status") == "reported" and not (output_dir / "cape.json").is_file():
             metadata["cape_status"] = "pending"
@@ -471,6 +474,8 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
     checkpoint()
     # Refresh the local signature result on every submission, even cached analyses.
     metadata["clamav"] = scan_clamav(sample)
+    if engines:
+        metadata["analysis_engines"]["clamav"] = engines["clamav"]
     write_json_report(metadata_path, metadata)
 
     if metadata.get("static_status") != "completed":
@@ -484,6 +489,8 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
             metadata["hextopsy"] = results
             metadata["yara_status"] = status
             metadata["yara_matches"] = matches or []
+            if engines:
+                metadata["analysis_engines"].update(static=engines["static"], pe=engines["pe"])
             metadata["static_status"] = ("completed" if len(results) == len(TOOLS)
                 and all(value == "COMPLETED" for value in results.values())
                 and status == "COMPLETED" else "partial")
@@ -504,12 +511,16 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
     checkpoint()
     if use_speakeasy:
         metadata["speakeasy_status"] = "running"
+        if engines:
+            metadata["analysis_engines"].pop("speakeasy", None)
         metadata.pop("speakeasy_error", None)
         metadata.pop("speakeasy_summary", None)
         write_json_report(metadata_path, metadata)
         try:
             check_compatibility(pe_info)
             summary = scan_speakeasy(sample, output_dir, write_json_report)
+            if engines:
+                metadata["analysis_engines"]["speakeasy"] = engines["speakeasy"]
             metadata["speakeasy_summary"] = summary
             metadata["speakeasy_status"] = summary["execution_status"]
             if summary["execution_reason"]:

@@ -1,0 +1,9 @@
+{
+  "PEFILE_SPEC": "pefile>=2024.8.26",
+  "PEFRAME_SPEC": "peframe-ds>=7.0.0,<8",
+  "FLOSS_SPEC": "flare-floss>=4.0.0a2,<5",
+  "PLATFORMDIRS_SPEC": "platformdirs>=4,<5",
+  "YARA_PYTHON_SPEC": "yara-python>=4,<5",
+  "PYZIPPER_SPEC": "pyzipper>=0.3.6,<1",
+  "SPEAKEASY_SPEC": "speakeasy-emulator>=2.0.0b1,<3"
+}

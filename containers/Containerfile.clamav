@@ -1,3 +1,3 @@
-FROM docker.io/library/ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends clamav && rm -rf /var/lib/apt/lists/*
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update -o APT::Update::Error-Mode=any && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && apt-get install -y --no-install-recommends clamav && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /input /var/lib/clamav
