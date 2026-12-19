@@ -53,7 +53,8 @@ from threading import RLock
 from modules.cancellation import checkpoint, AnalysisCancelled
 from modules.container_manager import recover_containers, ContainerCleanupError, UnsupportedEmulationError
 from modules.engine_state import active_images, prepare_metadata
-from modules.sample_view import build_view, read_projection, project_cape
+from modules.sample_view import build_view, read_projection, project_cape, project_emulation, retain_projection
+from modules.report_storage import inventory, unlink_file, LARGE_FILE_BYTES
 from modules.artifact_manager import preserve_artifacts
 from modules.cape_parser import load_report
 storage_lock = RLock()
@@ -161,6 +162,26 @@ REPORTS = {
     "floss": "floss.txt",
     "strings": "strings.txt"
 }
+
+REPORT_FILES = {
+    **REPORTS,
+    "yara": "yara.txt",
+    "dynamic": "cape.json",
+    "dynamic_summary": "cape_summary.json",
+    "emulation": "speakeasy.json",
+    "emulation_summary": "speakeasy_summary.json",
+}
+
+
+def stored_file_names(sha256):
+    return {**REPORT_FILES, "sample_zip": sha256 + ".zip"}
+
+
+def sample_is_active(sha256):
+    return bool(analysis_queue and any(
+        job.get("sha256") == sha256 and job["status"] in ("pending", "running", "cancelling")
+        for job in analysis_queue.jobs()))
+
 
 LIMITS = {
     "binwalk": {"timeout": 120, "max_output_mb": 15},
@@ -731,7 +752,9 @@ def sample_detail(sha256):
         if result is None:
             abort(404)
         directory = malware_info / sha256
-        view = build_view(result, directory, {**REPORTS, 'yara':'yara.txt', 'dynamic':'cape.json', 'emulation':'speakeasy.json'})
+        view = build_view(result, directory, REPORT_FILES)
+        stored_files = inventory(malware_info, sha256, stored_file_names(sha256))
+        can_delete = bool(analysis_queue and not analysis_queue.blocked and not sample_is_active(sha256))
         try:
             archive_stream, _ = open_original_archive(sha256, result)
             archive_stream.close()
@@ -739,17 +762,17 @@ def sample_detail(sha256):
         except OSError:
             archive_available = False
     return render_template("sample.html", result=result, view=view,
-                           archive_available=archive_available)
+                           archive_available=archive_available, stored_files=stored_files,
+                           can_delete=can_delete, message=request.args.get("message"))
 
 
 @app.route("/sample/<sha256>/report/<report_id>")
 def view_report(sha256, report_id):
-    report_names = {**REPORTS, 'yara':'yara.txt', 'dynamic':'cape.json', 'emulation':'speakeasy.json'}
-    filename = report_names.get(report_id)
+    filename = REPORT_FILES.get(report_id)
     sample = get_sample(sha256)
     if filename is None or sample is None:
         abort(404)
-    if report_id == "emulation" and sample.get("speakeasy_status") not in (None, "reported", "partial"):
+    if report_id in ("emulation", "emulation_summary") and sample.get("speakeasy_status") not in (None, "reported", "partial"):
         abort(404)
     path = malware_info / sha256 / filename
     if path.is_symlink() or not path.is_file():
@@ -765,10 +788,51 @@ def view_report(sha256, report_id):
     except OSError:
         abort(404)
     response = make_response(render_template('report.html', sha256=sha256, filename=filename,
-        report_id=report_id, content=content, page=page, pages=pages, size=size))
+        report_id=report_id, content=content, page=page, pages=pages, size=size,
+        large=size > LARGE_FILE_BYTES,
+        can_delete=bool(analysis_queue and not analysis_queue.blocked and not sample_is_active(sha256))))
     response.headers['Content-Security-Policy'] = "default-src 'self'; object-src 'none'; base-uri 'none'"
     response.headers['X-Content-Type-Options'] = 'nosniff'
     return response
+
+
+
+@app.route("/sample/<sha256>/stored-file/<file_id>/delete", methods=["POST"])
+def delete_stored_file(sha256, file_id):
+    """Delete an individual report or original ZIP, not the sample record."""
+    if (os.geteuid() == 0 or request.host != "127.0.0.1:8080"
+            or request.remote_addr != "127.0.0.1"
+            or not secrets.compare_digest(request.form.get("csrf_token", "").encode("utf-8"), csrf_token.encode("ascii"))):
+        abort(403)
+    if not re.fullmatch(r"[a-f0-9]{64}", sha256):
+        abort(404)
+    filename = stored_file_names(sha256).get(file_id)
+    if filename is None:
+        abort(404)
+    if request.form.get("confirmed") != "yes":
+        abort(400, description="Confirmation required.")
+    if analysis_queue is None:
+        abort(409, description="Analysis queue unavailable.")
+    try:
+        # Same lock order as whole-sample deletion; prevent enqueue/start
+        # from racing the file removal.
+        with storage_lock, analysis_queue.guard:
+            if analysis_queue.blocked or sample_is_active(sha256):
+                abort(409, description="Wait for the analysis and cleanup to finish.")
+            sample = get_sample(sha256)
+            if sample is None:
+                abort(404)
+            directory = malware_info / sha256
+            projector = {"dynamic": project_cape, "emulation": project_emulation}.get(file_id)
+            before_delete = (lambda: retain_projection(directory, filename, projector)) if projector else None
+            size = unlink_file(malware_info, sha256, filename, before_delete)
+    except (FileNotFoundError, PermissionError, NotADirectoryError):
+        abort(404)
+    except OSError as error:
+        print(f"[DELETE FILE] {error}", file=sys.stderr)
+        abort(500, description="File could not be deleted. Check the terminal and retry.")
+    return redirect(url_for("sample_detail", sha256=sha256,
+                            message=f"Deleted {filename} ({size:,} bytes)."), code=303)
 
 
 def _open_payload_zip(sha256, digest):
