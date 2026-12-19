@@ -9,6 +9,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from .cancellation import checkpoint
+from .engine_state import resolve_image
 
 IMAGE = 'localhost/venomstrike-speakeasy:latest'
 MAX_REPORT = 64 * 1024 * 1024
@@ -114,6 +115,10 @@ def _tracked_mount(name):
             shutil.rmtree(folder)
 
 def check_image_availability(image_name):
+    try:
+        image_name = resolve_image(image_name)
+    except (OSError, ValueError, KeyError) as exc:
+        return False, f'Invalid engine state: {exc}'
     if _cleanup_failure is not None:
         return False, _cleanup_failure
     podman = shutil.which('podman')
@@ -183,6 +188,10 @@ def run_isolated(image, sample, command, *, timeout=120, max_output=15*1024*1024
     checkpoint()
     if _cleanup_failure is not None:
         raise ContainerCleanupError(_cleanup_failure)
+    try:
+        image = resolve_image(image)
+    except (OSError, ValueError, KeyError) as exc:
+        raise ContainerError(f'Invalid engine state: {exc}') from exc
     available, reason = check_image_availability(image)
     if not available:
         raise ContainerError(reason)
