@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import venomstrike
 from modules.queue_manager import AnalysisQueue, ShutdownConflict
-from modules.shutdown_gate import ShutdownGate
+from modules.shutdown_gate import ShutdownGate, ShutdownRequestHandler
 from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Response
 
@@ -55,13 +55,13 @@ class ShutdownTests(unittest.TestCase):
         self.queue.close()
 
     def post(self, *, token=None, confirm="yes", base=BASE, remote="127.0.0.1",
-             origin=None, buffered=True):
+             origin=None, buffered=True, interrupt=False):
         headers = {} if origin is None else {"Origin": origin}
         return self.client.post(
             "/shutdown", base_url=base, buffered=buffered, headers=headers,
             environ_overrides={"REMOTE_ADDR": remote},
             data={"csrf_token": venomstrike.csrf_token if token is None else token,
-                  "confirmed": confirm},
+                  "confirmed": confirm, "interrupt": "yes" if interrupt else "no"},
         )
 
     def test_idle_shutdown_acknowledged_before_signal_and_seals_queue(self):
@@ -138,6 +138,41 @@ class ShutdownTests(unittest.TestCase):
         self.assertEqual(self.queue.jobs()[0]["id"], job_id)
         self.assertEqual(self.queue.jobs()[0]["status"], "completed")
 
+    def test_confirmed_interrupt_seals_active_queue_and_preserves_pending(self):
+        first = self.queue.enqueue(self.source, "first.txt", "static")
+        self.assertTrue(self.started.wait(2))
+        second = self.queue.enqueue(self.source, "second.txt", "static")
+        response = self.post(interrupt=True, buffered=False)
+        self.assertEqual(response.status_code, 202)
+        self.assertTrue(self.queue.stop.is_set())
+        self.assertTrue(self.queue.current_cancel.is_set())
+        response.close()
+        self.signal.assert_called_once()
+        self.release.set()
+        self.queue.thread.join(2)
+        self.assertFalse(self.queue.thread.is_alive())
+        rows = {job["id"]: job["status"] for job in self.queue.jobs()}
+        self.assertEqual(rows, {first: "interrupted", second: "pending"})
+        self.assertTrue((self.queue.pending / first / "first.txt").is_file())
+        self.assertTrue((self.queue.pending / second / "second.txt").is_file())
+
+    def test_confirmed_interrupt_admitted_while_existing_http_operation_drains(self):
+        environ = EnvironBuilder(path="/test", method="POST").get_environ()
+        with patch.object(self.gate, "app", lambda e, start: Response([b"body"])(e, start)):
+            operation = self.gate(environ, lambda s, h: None)
+        self.assertEqual(self.gate._active, 1)
+        response = self.post(interrupt=True, buffered=False)
+        self.assertEqual(response.status_code, 202)
+        response.close()
+        self.assertTrue(self.queue.stop.is_set())
+        done = threading.Event()
+        waiter = threading.Thread(target=lambda: (self.gate.wait_idle(), done.set()))
+        waiter.start()
+        self.assertFalse(done.wait(.05))
+        operation.close()
+        self.assertTrue(done.wait(2))
+        waiter.join(2)
+
     def test_dashboard_contains_shutdown_control(self):
         with patch.object(venomstrike, "get_dashboard_samples", return_value=[]), \
              patch.object(venomstrike, "check_cape_availability", return_value=(False, "Unavailable")), \
@@ -197,6 +232,66 @@ class IdleQueueGateTests(unittest.TestCase):
         blocked = gate(environ, lambda s, h: status.append(s))
         self.assertEqual(status[-1], "503 SERVICE UNAVAILABLE")
         blocked.close()
+
+    def test_exhausted_iterator_releases_even_without_server_close(self):
+        gate = ShutdownGate(lambda e, start: Response([b"ok"])(e, start))
+        environ = EnvironBuilder(path="/submit", method="POST").get_environ()
+        response = gate(environ, lambda s, h: None)
+        self.assertEqual(list(response), [b"ok"])
+        self.assertEqual(gate._active, 0)
+        response.close()
+        self.assertEqual(gate._active, 0)
+
+    def test_close_exception_cannot_leak_operation(self):
+        class Faulty:
+            def __iter__(self):
+                return iter([b"ok"])
+            def close(self):
+                raise OSError("simulated disconnected stream")
+        gate = ShutdownGate(lambda e, start: Faulty())
+        environ = EnvironBuilder(path="/submit", method="POST").get_environ()
+        response = gate(environ, lambda s, h: None)
+        with self.assertRaises(OSError):
+            response.close()
+        self.assertEqual(gate._active, 0)
+        response.close()
+
+    def test_request_handler_finalizes_after_socket_error(self):
+        from werkzeug.serving import WSGIRequestHandler
+        gate = ShutdownGate(lambda e, start: Response([b"ok"])(e, start))
+        environ = EnvironBuilder(path="/submit", method="POST").get_environ()
+        response = gate(environ, lambda s, h: None)
+        handler = object.__new__(ShutdownRequestHandler)
+        handler.environ = environ
+        with patch.object(WSGIRequestHandler, "run_wsgi", side_effect=ConnectionResetError):
+            with self.assertRaises(ConnectionResetError):
+                handler.run_wsgi()
+        self.assertEqual(gate._active, 0)
+        response.close()
+
+    def test_cleanup_only_owned_uploads_under_worker_lock(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Queue"
+            queue = AnalysisQueue(root, lambda *args, **kwargs: None)
+            orphan = queue.uploads / ("upload-" + "a"*32)
+            orphan.mkdir()
+            (orphan / "temporary.txt").write_text("harmless")
+            other = queue.uploads / "keep"
+            other.mkdir()
+            pending = queue.pending / "keep"
+            pending.mkdir()
+            called = []
+            def recover():
+                called.append(True)
+                with (root / "worker.lock").open("a") as other_lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            queue.close(recover=recover)
+            self.assertEqual(called, [True])
+            self.assertFalse(orphan.exists())
+            self.assertTrue(other.is_dir())
+            self.assertTrue(pending.is_dir())
 
     def test_gate_releases_operation_if_wsgi_app_raises(self):
         def app(environ, start_response):
