@@ -79,7 +79,7 @@
       {% if query or verdict != 'all' %}<a class="clear-link" href="{{ url_for('index', per_page=per_page) }}">Clear</a>{% endif %}
     </form>
     <button class="queue-button" type="button" id="open-queue">{{ icon('queue') }} Queue ({{ active_count }}){% if active_count %}<span class="active-dot"></span>{% endif %}</button>
-    <button class="shutdown-button" type="button" id="open-shutdown" title="Stop VenomStrike safely when the analysis queue is idle">{{ icon('power') }} Shutdown</button>
+    <button class="shutdown-button" type="button" id="open-shutdown" title="Stop VenomStrike and clean up its temporary resources">{{ icon('power') }} Shutdown</button>
   </div>
 
   <section class="repository" aria-labelledby="recent-title">
@@ -160,10 +160,11 @@
   <dialog id="shutdown-dialog" class="shutdown-dialog" aria-labelledby="shutdown-title">
     <h2 id="shutdown-title">Shutdown VenomStrike?</h2>
     <p>Stop the local analysis platform. Your stored samples, reports and queue history will remain available when you reopen VenomStrike.</p>
-    <p class="muted small">Finish or cancel any active and pending analyses before shutting down.</p>
+    <p class="muted small">Running analyses will be interrupted; pending jobs and any unverified sample copies will be retained. Temporary uploads and tracked containers will be cleaned. Existing downloads and storage operations must finish.</p>
     <form method="post" action="{{ url_for('shutdown') }}" id="shutdown-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="confirmed" value="yes">
+      <input type="hidden" name="interrupt" value="yes">
       <p class="shutdown-feedback" id="shutdown-feedback" role="status" aria-live="polite" hidden></p>
       <div class="dialog-actions">
         <button type="button" class="secondary" id="shutdown-cancel" autofocus>Cancel</button>
