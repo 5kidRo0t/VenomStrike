@@ -46,12 +46,12 @@ from modules.shutdown_gate import ShutdownGate, ShutdownRequestHandler
 from modules.archive_manager import archive_sample, verify_archive
 from modules.clamav_scanner import scan_clamav
 from modules.container_manager import (check_speakeasy_availability, check_image_availability, run_isolated, ContainerError, STATIC_IMAGE, PE_IMAGE, CLAM_IMAGE, INPUT)
-from modules.speakeasy_scanner import scan_speakeasy
+from modules.speakeasy_scanner import scan_speakeasy, check_compatibility
 from modules.deletion_manager import delete_samples, DeletionConflict
 from flask import abort, redirect, url_for, send_file, make_response
 from threading import RLock
 from modules.cancellation import checkpoint, AnalysisCancelled
-from modules.container_manager import recover_containers, ContainerCleanupError
+from modules.container_manager import recover_containers, ContainerCleanupError, UnsupportedEmulationError
 from modules.sample_view import build_view, read_projection, project_cape
 from modules.artifact_manager import preserve_artifacts
 from modules.cape_parser import load_report
@@ -206,8 +206,14 @@ def inspect_pe(sample):
     if set(data) == {'invalid'} and isinstance(data['invalid'], str):
         raise InvalidPEError('The submitted file is not a valid PE.')
     info = data.get('pe')
-    if not isinstance(info, dict) or set(info) != {'architecture','format','type','imphash','timestamp','timestamp_utc','sections','warnings'}:
+    expected = {'architecture','format','type','imphash','timestamp','timestamp_utc','sections','warnings'}
+    if not isinstance(info, dict) or set(info) not in (expected, expected | {'clr'}):
         raise ContainerError('Invalid PE metadata.')
+    # Older local image/report versions remain compatible, but CLR status is
+    # unknown until the updated inspector has actually examined the sample.
+    info.setdefault('clr', 'unknown')
+    if info['clr'] not in ('none', 'il_only', 'mixed_or_native', 'unknown'):
+        raise ContainerError('Invalid PE CLR metadata.')
     if info['format'] not in ('PE32','PE32+') or info['type'] not in ('EXE','DLL','PE') or not isinstance(info['architecture'], str) or not isinstance(info['sections'], list) or not isinstance(info['warnings'], list):
         raise ContainerError('Invalid PE metadata values.')
     def uint32(value):
@@ -502,12 +508,17 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
         metadata.pop("speakeasy_summary", None)
         write_json_report(metadata_path, metadata)
         try:
-            if pe_info["architecture"] not in ("x86", "x64"):
-                raise ValueError("Speakeasy supports x86/x64 PE files only.")
-            metadata["speakeasy_summary"] = scan_speakeasy(sample, output_dir, write_json_report)
-            metadata["speakeasy_status"] = "reported"
+            check_compatibility(pe_info)
+            summary = scan_speakeasy(sample, output_dir, write_json_report)
+            metadata["speakeasy_summary"] = summary
+            metadata["speakeasy_status"] = summary["execution_status"]
+            if summary["execution_reason"]:
+                metadata["speakeasy_error"] = summary["execution_reason"]
         except (AnalysisCancelled, ContainerCleanupError):
             raise
+        except UnsupportedEmulationError as error:
+            metadata["speakeasy_status"] = "unsupported"
+            metadata["speakeasy_error"] = str(error)
         except Exception as error:
             metadata["speakeasy_status"] = "failed"
             metadata["speakeasy_error"] = str(error)
@@ -724,7 +735,10 @@ def sample_detail(sha256):
 def view_report(sha256, report_id):
     report_names = {**REPORTS, 'yara':'yara.txt', 'dynamic':'cape.json', 'emulation':'speakeasy.json'}
     filename = report_names.get(report_id)
-    if filename is None or get_sample(sha256) is None:
+    sample = get_sample(sha256)
+    if filename is None or sample is None:
+        abort(404)
+    if report_id == "emulation" and sample.get("speakeasy_status") not in (None, "reported", "partial"):
         abort(404)
     path = malware_info / sha256 / filename
     if path.is_symlink() or not path.is_file():
