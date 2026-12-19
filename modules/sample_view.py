@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Compact defensive report projection; keep full reports unchanged on disk."""
 import json
+import os
+import tempfile
 import re
 from collections import Counter
 from pathlib import Path
@@ -176,11 +178,26 @@ def project_emulation(report):
 def read_projection(directory, filename, project, warnings):
     source = directory / filename
     cache = directory / (filename + '.view.json')
-    if source.is_symlink() or not source.is_file():
+    version = CAPE_VERSION if filename == 'cape.json' else VERSION
+    if source.is_symlink():
+        return {}
+    if not source.is_file():
+        # An explicitly deleted full report may leave its compact projection
+        # behind so the sample details and payload downloads remain available.
+        if not source.exists() and cache.is_file() and not cache.is_symlink():
+            try:
+                saved = json.loads(cache.read_text(encoding='utf-8'))
+                if (saved.get('retained_after_delete') is True
+                        and isinstance(saved.get('identity'), list)
+                        and len(saved['identity']) == 3 and saved['identity'][0] == version
+                        and isinstance(saved.get('data'), dict)):
+                    return saved['data']
+            except (OSError, ValueError, AttributeError, RecursionError):
+                pass
         return {}
     try:
         info = source.stat()
-        identity = [CAPE_VERSION if filename == 'cape.json' else VERSION, info.st_size, info.st_mtime_ns]
+        identity = [version, info.st_size, info.st_mtime_ns]
         if cache.is_file() and not cache.is_symlink():
             try:
                 saved = json.loads(cache.read_text(encoding='utf-8'))
@@ -196,18 +213,34 @@ def read_projection(directory, filename, project, warnings):
             raise ValueError('Invalid report format')
         data = project(report)
         # Atomic cache; the source JSON is never rewritten.
-        import tempfile, os
-        fd, name = tempfile.mkstemp(prefix='.view-',dir=directory)
-        try:
-            with os.fdopen(fd,'w',encoding='utf-8') as stream:
-                json.dump({'identity': identity, 'data': data}, stream, ensure_ascii=False)
-            os.replace(name,cache)
-        finally:
-            Path(name).unlink(missing_ok=True)
+        write_projection(directory, cache, {'identity': identity, 'data': data})
         return data
     except (OSError, ValueError, RecursionError, TypeError) as error:
         warnings.append(f'{filename}: summary unavailable ({type(error).__name__}).')
         return {}
+
+def write_projection(directory, cache, content):
+    fd, name = tempfile.mkstemp(prefix='.view-', dir=directory)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(content, stream, ensure_ascii=False)
+        os.replace(name, cache)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def retain_projection(directory, filename, project):
+    """Preserve compact UI data, not the full report, before manual removal."""
+    source = directory / filename
+    data = read_projection(directory, filename, project, [])
+    if not data:
+        return
+    info = source.stat()
+    version = CAPE_VERSION if filename == 'cape.json' else VERSION
+    write_projection(directory, directory / (filename + '.view.json'),
+                     {'identity': [version, info.st_size, info.st_mtime_ns],
+                      'data': data, 'retained_after_delete': True})
+
 
 def build_view(sample, directory, reports):
     cape = mapping(sample.get('cape_summary'))
@@ -245,7 +278,7 @@ def build_view(sample, directory, reports):
                                    'skipped' if record.get('status') == 'skipped' else 'unavailable')
         entry['archive_reason'] = record.get('reason') if is_payload else None
     available_reports = {key: filename for key,filename in reports.items()
-                         if (key != 'emulation' or emulation_available)
+                         if (key not in ('emulation','emulation_summary') or emulation_available)
                          and not (directory/filename).is_symlink() and (directory/filename).is_file()}
     risk = assessment(sample)
     return dict(verdict=risk["verdict"], risk=risk, detections=detections, av=av, av_signatures=signatures,
