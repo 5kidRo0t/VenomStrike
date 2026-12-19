@@ -36,7 +36,6 @@
   </div>
   {% for warning in view.warnings %}<p class="notice">{{ warning }}</p>{% endfor %}
   {% if result.get('cape_error') %}<p class="notice">{{ result.cape_error }}</p>{% endif %}
-  {% if result.get('speakeasy_error') %}<p class="notice">{{ result.speakeasy_error }}</p>{% endif %}
   <div class="detail-columns">
     <div class="detail-main">
       <section class="detail-panel panel">
@@ -54,6 +53,7 @@
         <dl class="file-facts">
           <dt>File type</dt><dd>{{ file_info.get('type') or ([pe.get('format'),pe.get('type'),pe.get('architecture')]|select|join(' ')) or 'Unavailable' }}</dd>
           <dt>Submitted</dt><dd>{{ result.created_at[:19]|replace('T',' ') ~ ' UTC' if result.get('created_at') else 'Not recorded (legacy sample)' }}</dd>
+          <dt>CLR runtime</dt><dd>{{ {'none':'No CLR header detected','il_only':'.NET (IL-only)','mixed_or_native':'CLR (mixed-mode / native / precompiled)','unknown':'Unknown or malformed CLR header'}.get(pe.get('clr'), 'Not inspected (legacy report)') }}</dd>
           <dt>PE timestamp</dt><dd>{{ pe.get('timestamp_utc') or 'Unavailable' }}</dd>
           <dt>File size</dt><dd>{{ '{:,}'.format(result.size or 0) }} bytes</dd>
         </dl>
@@ -71,8 +71,12 @@
         {% endif %}
       </section>
       <section class="detail-panel panel">
-        <div class="detail-heading"><h2>Emulated execution</h2><span class="inline-status">{{ result.get('speakeasy_status','not requested')|replace('_',' ') }}</span></div>
-        {% if emu %}
+        {% set emulation_status = result.get('speakeasy_status','not_requested') %}
+        <div class="detail-heading"><h2>Emulated execution</h2><span class="inline-status">{{ 'COMPLETED' if emulation_status == 'reported' else emulation_status|replace('_',' ')|upper }}</span></div>
+        {% if result.get('speakeasy_error') %}<p class="notice">{{ result.speakeasy_error }}</p>{% endif %}
+        {% if emulation_status == 'unsupported' %}
+        <p class="muted small">Static analysis remains available. A compatible isolated CAPE guest can be used if configured and selected.</p>
+        {% elif emu %}
         <div class="data-grid emu-grid">
           <div><span>API calls</span><strong>{{ '{:,}'.format(emu.api_calls) }}</strong></div>
           <div><span>Instructions</span><strong>{{ '{:,}'.format(emu.instructions) }}</strong></div>
