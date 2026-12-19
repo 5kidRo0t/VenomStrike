@@ -4,185 +4,138 @@
 
 <br>
 
-# VenomStrike by 5kidRo0t ver. WORKING :D
-### ⚠️ This project is being developed in collaboration with ChatGPT, an AI assistant. 🙂
+# VenomStrike 1.0 — by 5kidRo0t | Code generation and development in collaboration with ChatGPT (OpenAI)
 
-<img width="1536" height="1024" alt="Infografía VenomStrike_ aislamiento en contenedores" src="https://github.com/user-attachments/assets/20f0c2ae-7d20-43ae-9256-91cca9ad06cf" />
+Free and open-source malware analysis platform for GNU/Linux · GPL-3.0
 
-## ⚠️ Important Notice Regarding CAPE Sandbox
+## 🇪🇸 ¿Cómo instalar VenomStrike?
+
+1. En GitHub, pulsa **Code → Download ZIP** y extrae el contenido en una carpeta permanente.
+2. Abre una terminal dentro de la carpeta de VenomStrike.
+3. Ejecuta:
+
+```bash
+bash install.sh
+```
+
+**Una vez instalado, podrás abrir VenomStrike desde el menú de aplicaciones de GNU/Linux, como cualquier otra aplicación.** El iniciador abrirá automáticamente la interfaz web en tu navegador, sin necesidad de utilizar la terminal.
+
+Si prefieres iniciarlo desde la terminal, ejecuta:
+
+```bash
+bash launch.sh
+```
+
+La interfaz web estará disponible en **http://127.0.0.1:8080**.
+
+Para cerrar VenomStrike, utiliza el botón **Shutdown** de su interfaz web. Esto detiene la plataforma y limpia los recursos temporales sin eliminar tus muestras ni informes guardados. Si hay análisis en curso, espera a que terminen si no deseas interrumpirlos. Cerrar la pestaña del navegador no detiene VenomStrike.
+
+**Requisitos:** GNU/Linux x86-64, systemd y cgroups v2. Probado en Ubuntu 24.04 LTS. Se requiere Internet durante la instalación. Ejecuta el instalador como usuario normal, sin `sudo`: solicitará permisos cuando necesite instalar dependencias del sistema.
+
+### 🔄 Actualizar las herramientas
+
+Siempre que quieras actualizar las herramientas de análisis, cierra VenomStrike mediante **Shutdown**, abre una terminal en la carpeta de VenomStrike y ejecuta el siguiente comando. Se necesita conexión a Internet:
+
+```bash
+bash update.sh
+```
+
+Consulta las versiones con:
+
+```bash
+bash update.sh --versions
+```
+
+O recupera las imágenes anteriores con:
+
+```bash
+bash update.sh --rollback
+```
+
+### ¿Qué es VenomStrike?
+
+VenomStrike es una plataforma local de análisis e investigación de malware centrada en archivos PE de Windows. Permite crear y gestionar un repositorio privado de muestras, sin depender de servicios externos para su análisis local.
+
+- Análisis estático con Binwalk, PECheck, PEframe, FLOSS, ExifTool y Strings.
+- Detección mediante YARA y ClamAV.
+- Emulación de PE compatibles con Speakeasy.
+- Integración opcional con CAPE Sandbox para análisis dinámico.
+- Cálculo de hashes, conservación de muestras en ZIP cifrados, informes, evidencias y gestión de una cola de análisis desde una interfaz web.
+
+**CAPE Sandbox no es necesario para utilizar VenomStrike.** Su instalación, configuración y aislamiento corren a cargo del usuario.
+
+### ⚠️ Aviso de seguridad y errores
 
 > [!WARNING]
-> **CAPE Sandbox will not be included in the future VenomStrike automated installer.**
->
-> For security reasons, we have decided not to distribute, install, or automatically configure CAPE Sandbox as part of VenomStrike.
->
-> The installation, configuration, virtualization, network isolation, and maintenance of CAPE Sandbox will be the sole responsibility of the user, who must ensure that their dynamic analysis environment is properly configured and isolated.
+> Esta es la primera versión oficial (1.0) y puede contener errores. Se han tomado medidas para reducir el riesgo mediante contenedores Rootless Podman sin acceso a la red, restricciones de permisos y límites de recursos. Sin embargo, ningún aislamiento garantiza una seguridad absoluta. Se recomienda analizar muestras en un entorno dedicado y aislado.
 
-VenomStrike is designed to work alongside CAPE Sandbox through its REST API, allowing users to leverage its dynamic analysis capabilities from a unified web interface.
+El software se distribuye tal cual, sin garantías. En la medida permitida por la legislación aplicable, el autor no se hace responsable de daños derivados del uso de VenomStrike ni de su utilización indebida.
 
-However, **CAPE Sandbox is an entirely optional component and is not a mandatory dependency of VenomStrike.**
-
-Users who choose not to use CAPE Sandbox will retain access to all static analysis capabilities, ClamAV and YARA detection, and Speakeasy emulation, protected by the Rootless Podman-based isolation architecture.
-
-The decision to exclude CAPE Sandbox from the future installer reflects our commitment to security and the risks associated with providing an automated configuration of an environment intended to execute real malware.
-
-
-## 🇪🇸 Estado actual del desarrollo
-
-VenomStrike es una **plataforma local de análisis e investigación de malware** inspirada en el modelo de organización de MalwareBazaar. Su objetivo es permitir a los analistas construir y gestionar su propio repositorio privado de muestras, centralizando su análisis, identificación y conservación de evidencias sin depender de plataformas externas.
-
-Actualmente está orientada al análisis de archivos Portable Executable (PE) de Windows.
-
-### Tercera fase del desarrollo
-
-VenomStrike ha alcanzado su tercera fase de desarrollo. Tanto la arquitectura principal de análisis como la interfaz web están implementadas, y actualmente disponemos de una **versión funcional y utilizable de la herramienta**.
-
-El desarrollo se ha dividido en tres fases:
-
-- **Fase 1 — Arquitectura y motores de análisis:** Completada.
-- **Fase 2 — Interfaz web e integración de resultados:** Completada.
-- **Fase 3 — Pruebas, estabilidad y optimización:** En progreso.
-
-Esta nueva etapa está centrada en detectar y solucionar errores, mejorar la estabilidad, optimizar el consumo de recursos y validar el comportamiento de la herramienta en diferentes escenarios de análisis.
-
-### Funcionalidades implementadas
-
-- **Gestión de muestras:** Validación de archivos PE, cálculo de hashes MD5, SHA-256 y SHA-512, detección de duplicados y extracción de información estructural.
-- **Análisis estático:** Integración de Hextopsy mediante Binwalk, PECheck, PEframe, FLOSS, ExifTool y Strings.
-- **Detección mediante firmas:** Integración local de YARA y ClamAV.
-- **Emulación:** Integración de Speakeasy para archivos PE de 32 y 64 bits.
-- **Análisis dinámico:** Integración opcional de CAPE Sandbox mediante su API REST, con gestión automatizada de servicios.
-- **Sistema de puntuación independiente:** Evaluación preliminar de muestras sin necesidad de utilizar CAPE Sandbox.
-- **Repositorio persistente:** Conservación de muestras en archivos ZIP cifrados mediante AES-256 y protegidos por contraseña.
-- **Gestión de evidencias:** Conservación de informes, metadatos de archivos depositados y payloads extraídos por CAPE Sandbox.
-- **Cola de análisis:** Procesamiento secuencial, cancelación de tareas y recuperación de análisis pendientes.
-- **Gestión del repositorio:** Búsqueda, filtrado, consulta y eliminación individual o múltiple de muestras.
-
-### Interfaz web
-
-La interfaz web de VenomStrike está desarrollada con Flask, Jinja2, HTML, CSS y JavaScript, con una estética oscura de acentos verdes y una identidad visual propia.
-
-Dispone de dos espacios principales:
-
-- **Dashboard:** Estadísticas, búsqueda de muestras, filtros, selección de modos de análisis y gestión de la cola.
-- **Ficha de la muestra:** Presentación unificada de los resultados, puntuación, veredicto, información del archivo, firmas, comportamiento, resultados de emulación y artefactos extraídos.
-
-Los informes de análisis estático pueden consultarse individualmente desde la propia interfaz.
-
-### Modos de análisis
-
-| Modo | Hextopsy | YARA | ClamAV | Speakeasy | CAPE Sandbox |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Static analysis only | ✓ | ✓ | ✓ | — | — |
-| Static analysis + Speakeasy | ✓ | ✓ | ✓ | ✓ | — |
-| Static analysis + CAPE | ✓ | ✓ | ✓ | — | ✓ |
-| Full analysis | ✓ | ✓ | ✓ | ✓ | ✓ |
-
-CAPE Sandbox es completamente opcional. VenomStrike puede funcionar de manera independiente sin necesidad de instalarlo.
-
-### Seguridad y aislamiento
-
-Las herramientas locales de análisis se ejecutan en contenedores temporales mediante **Podman Rootless y crun**, aplicando diferentes medidas de aislamiento:
-
-- Ejecución sin privilegios administrativos.
-- Aislamiento de red y espacios de nombres de Linux.
-- Sistemas de archivos de solo lectura.
-- Restricción de capacidades, Seccomp y `no-new-privileges`.
-- Límites de memoria, CPU, procesos y tiempo de ejecución.
-- Limpieza y verificación de los contenedores utilizados durante el análisis.
-
-CAPE Sandbox mantiene su propia arquitectura de virtualización y aislamiento.
-
-Estas medidas reducen la superficie de ataque, pero **no constituyen una garantía absoluta de seguridad**. Asimismo, la ausencia de detecciones no garantiza que una muestra sea segura.
-
-### Próximos objetivos
-
-- Mejorar la estabilidad y fiabilidad de la herramienta.
-- Detectar y solucionar errores mediante pruebas manuales y automatizadas.
-- Optimizar el rendimiento y el consumo de recursos.
-- Revisar y reforzar las medidas de seguridad.
-- Preparar un instalador automatizado para GNU/Linux, inicialmente orientado a Ubuntu 24.04 LTS.
-- Publicar la primera versión estable de VenomStrike.
-
-**VenomStrike se encuentra en desarrollo activo y ya dispone de una versión funcional.** Actualmente estamos trabajando en su refinamiento y, si las pruebas evolucionan favorablemente, esperamos poder ofrecer próximamente un instalador que simplifique su puesta en funcionamiento.
+Si encuentras un error, puedes comunicarlo a **[skidoxroot@gmail.com](mailto:skidoxroot@gmail.com)**. Incluye la distribución, la versión y los mensajes de error, sin adjuntar muestras de malware.
 
 ---
 
-## 🇬🇧 Current Development Status
+## 🇬🇧 How to install VenomStrike
 
-VenomStrike is a **locally hosted malware analysis and research platform** inspired by MalwareBazaar's organizational model. Its goal is to enable analysts to build and manage their own private sample repository, centralizing analysis, identification, and evidence preservation without relying on external platforms.
+1. On GitHub, select **Code → Download ZIP** and extract the contents to a permanent directory.
+2. Open a terminal in the VenomStrike directory.
+3. Run:
 
-It currently focuses on Windows Portable Executable (PE) files.
+```bash
+bash install.sh
+```
 
-### Third Development Phase
+**Once installed, you can open VenomStrike from the GNU/Linux application menu just like any other application.** The launcher automatically opens the web interface in your browser, without requiring the terminal.
 
-VenomStrike has reached its third development phase. Both the core analysis architecture and the web interface have been implemented, and a **functional and usable version of the tool is now available**.
+If you prefer launching it from the terminal, run:
 
-Development has been divided into three phases:
+```bash
+bash launch.sh
+```
 
-- **Phase 1 — Architecture and analysis engines:** Completed.
-- **Phase 2 — Web interface and result integration:** Completed.
-- **Phase 3 — Testing, stability, and optimization:** In progress.
+The web interface is available at **http://127.0.0.1:8080**.
 
-This new stage focuses on identifying and fixing bugs, improving stability, optimizing resource consumption, and validating the tool's behavior across different analysis scenarios.
+To close VenomStrike, use the **Shutdown** button in its web interface. This stops the platform and cleans up temporary resources without deleting your stored samples or reports. Wait for running analyses to finish if you do not want to interrupt them. Closing the browser tab does not stop VenomStrike.
 
-### Implemented Features
+**Requirements:** x86-64 GNU/Linux, systemd and cgroups v2. Tested on Ubuntu 24.04 LTS. Internet access is required during installation. Run the installer as a regular user, without `sudo`; it will request privileges when system dependencies need to be installed.
 
-- **Sample Management:** PE file validation, MD5, SHA-256 and SHA-512 hash calculation, duplicate detection, and structural information extraction.
-- **Static Analysis:** Hextopsy integration through Binwalk, PECheck, PEframe, FLOSS, ExifTool, and Strings.
-- **Signature-Based Detection:** Local YARA and ClamAV integration.
-- **Emulation:** Speakeasy integration for 32-bit and 64-bit PE files.
-- **Dynamic Analysis:** Optional CAPE Sandbox integration through its REST API, with automated service management.
-- **Independent Scoring System:** Preliminary sample assessment without requiring CAPE Sandbox.
-- **Persistent Repository:** Sample preservation in AES-256 encrypted, password-protected ZIP archives.
-- **Evidence Management:** Preservation of reports, dropped file metadata, and payloads extracted by CAPE Sandbox.
-- **Analysis Queue:** Sequential processing, task cancellation, and pending analysis recovery.
-- **Repository Management:** Sample searching, filtering, browsing, and individual or bulk deletion.
+### 🔄 Updating the analysis tools
 
-### Web Interface
+Whenever you want to update the analysis tools, close VenomStrike using **Shutdown**, open a terminal in the VenomStrike directory and run the following command. Internet access is required:
 
-The VenomStrike web interface is built with Flask, Jinja2, HTML, CSS, and JavaScript, featuring a dark green-accented theme and its own visual identity.
+```bash
+bash update.sh
+```
 
-It provides two main views:
+Check installed versions with:
 
-- **Dashboard:** Repository statistics, sample searching, filters, analysis mode selection, and queue management.
-- **Sample Details:** Unified presentation of analysis results, score, verdict, file information, signatures, behavior, emulation results, and extracted artifacts.
+```bash
+bash update.sh --versions
+```
 
-Individual static analysis reports can be accessed directly through the web interface.
+Or restore the previous image set with:
 
-### Analysis Modes
+```bash
+bash update.sh --rollback
+```
 
-| Mode | Hextopsy | YARA | ClamAV | Speakeasy | CAPE Sandbox |
-|---|:---:|:---:|:---:|:---:|:---:|
-| Static analysis only | ✓ | ✓ | ✓ | — | — |
-| Static analysis + Speakeasy | ✓ | ✓ | ✓ | ✓ | — |
-| Static analysis + CAPE | ✓ | ✓ | ✓ | — | ✓ |
-| Full analysis | ✓ | ✓ | ✓ | ✓ | ✓ |
+### What is VenomStrike?
 
-CAPE Sandbox is entirely optional. VenomStrike can operate independently without requiring its installation.
+VenomStrike is a locally hosted malware analysis and research platform focused on Windows PE files. It enables analysts to build and manage a private sample repository without relying on external services for local analysis.
 
-### Security and Isolation
+- Static analysis with Binwalk, PECheck, PEframe, FLOSS, ExifTool and Strings.
+- YARA and ClamAV detection.
+- Supported PE emulation with Speakeasy.
+- Optional CAPE Sandbox integration for dynamic analysis.
+- File hashing, encrypted ZIP sample storage, reports, evidence preservation and analysis queue management through a web interface.
 
-Local analysis tools run inside temporary containers managed by **Rootless Podman and crun**, implementing several isolation measures:
+**CAPE Sandbox is optional.** Its installation, configuration and isolation are the user's responsibility.
 
-- Unprivileged execution.
-- Network isolation and Linux namespace isolation.
-- Read-only filesystems.
-- Capability restrictions, Seccomp, and `no-new-privileges`.
-- Memory, CPU, process, and execution time limits.
-- Cleanup and verification of containers used during analysis.
+### ⚠️ Security notice and bug reports
 
-CAPE Sandbox maintains its own virtualization and isolation architecture.
+> [!WARNING]
+> This is the first official release (1.0) and may contain bugs. Security measures include network-isolated Rootless Podman containers, restricted permissions and resource limits. However, no isolation mechanism guarantees absolute security. Use a dedicated, isolated analysis environment.
 
-These measures reduce the attack surface but **do not constitute an absolute security guarantee**. Likewise, a lack of detections does not guarantee that a sample is safe.
+The software is provided as is, without warranties. To the extent permitted by applicable law, the author is not responsible for damage resulting from its use or misuse.
 
-### Upcoming Goals
-
-- Improve the tool's stability and reliability.
-- Identify and fix bugs through manual and automated testing.
-- Optimize performance and resource consumption.
-- Review and strengthen security measures.
-- Prepare an automated installer for GNU/Linux, initially targeting Ubuntu 24.04 LTS.
-- Publish the first stable release of VenomStrike.
-
-**VenomStrike is under active development and has reached a functional and usable state.** We are currently refining the platform and, if testing progresses successfully, we hope to provide an installer in the near future to simplify deployment.
+Please report bugs to **[skidoxroot@gmail.com](mailto:skidoxroot@gmail.com)**. Include your distribution, version and error messages, without attaching malware samples.
