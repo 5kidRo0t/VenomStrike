@@ -1,0 +1,9 @@
+**
+!modules/
+!modules/third_party/
+!modules/third_party/pecheck.py
+!containers/
+!containers/inspect_pe.py
+!containers/Containerfile.*
+!containers/speakeasy/
+!containers/speakeasy/Containerfile
