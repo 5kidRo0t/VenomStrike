@@ -3,7 +3,7 @@ FROM docker.io/library/python:3.12-slim-trixie
 
 RUN apt-get update -o APT::Update::Error-Mode=any && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    build-essential libmagic-dev libssl-dev libncurses-dev swig \
+    build-essential libmagic-dev libssl-dev libncurses-dev libreadline-dev swig \
     binwalk binutils libimage-exiftool-perl && \
     rm -rf /var/lib/apt/lists/*
 
@@ -17,10 +17,25 @@ ARG PLATFORMDIRS_SPEC=platformdirs>=4,<5
 ARG YARA_PYTHON_SPEC=yara-python>=4,<5
 ARG PYZIPPER_SPEC=pyzipper>=0.3.6,<1
 
+# PEframe 7.x declares a deprecated external readline package on Linux.
+# CPython already provides readline. Verify that module, then remove only
+# that requirement from the downloaded wheel's metadata and rebuild RECORD.
+RUN python -c "import readline; print(readline.__file__)" \
+    && python -m venv /tmp/peframe-wheel-tools \
+    && /tmp/peframe-wheel-tools/bin/pip --isolated install --index-url https://pypi.org/simple --no-cache-dir 'wheel>=0.45,<1' \
+    && mkdir -p /tmp/peframe-original /tmp/peframe-unpacked /tmp/peframe-patched \
+    && /tmp/peframe-wheel-tools/bin/pip --isolated download --index-url https://pypi.org/simple --no-cache-dir --no-deps --only-binary=:all: --dest /tmp/peframe-original "$PEFRAME_SPEC" \
+    && /tmp/peframe-wheel-tools/bin/python -m wheel unpack -d /tmp/peframe-unpacked /tmp/peframe-original/*.whl \
+    && python -c 'from pathlib import Path; import re; p, = Path("/tmp/peframe-unpacked").glob("*/*.dist-info/METADATA"); raw = p.read_bytes(); nl = b"\r\n" if b"\r\n\r\n" in raw else b"\n"; head, sep, body = raw.partition(nl + nl); assert sep, "Invalid PEframe METADATA"; fields = re.split(rb"\r?\n(?=[^ \t])", head); assert any(re.match(rb"(?i)^Name:[ \t]*peframe[-_]ds$", f) for f in fields), "Unexpected wheel project"; kept = [f for f in fields if not re.match(rb"(?i)^Requires-Dist:[ \t]*readline(?=$|[ \t;(<>=!~\[])", f)]; print("PEframe: obsolete readline requirements removed:", len(fields)-len(kept)); p.write_bytes(nl.join(kept)+sep+body)' \
+    && /tmp/peframe-wheel-tools/bin/python -m wheel pack -d /tmp/peframe-patched /tmp/peframe-unpacked/* \
+    && rm -rf /tmp/peframe-wheel-tools
+
 RUN pip --isolated install --index-url https://pypi.org/simple --no-cache-dir \
-    "$PEFILE_SPEC" "$PEFRAME_SPEC" "$FLOSS_SPEC" "$PLATFORMDIRS_SPEC" \
+    "$PEFILE_SPEC" /tmp/peframe-patched/*.whl "$FLOSS_SPEC" "$PLATFORMDIRS_SPEC" \
     "$YARA_PYTHON_SPEC" pyasn1 pyasn1-modules "$PYZIPPER_SPEC" \
-    && pip check
+    && pip check \
+    && python -c "import readline, sysconfig; from pathlib import Path; assert Path(readline.__file__).is_relative_to(Path(sysconfig.get_path('stdlib')) / 'lib-dynload')" \
+    && rm -rf /tmp/peframe-original /tmp/peframe-unpacked /tmp/peframe-patched
 
 RUN python -c "from floss.main import main"
 
