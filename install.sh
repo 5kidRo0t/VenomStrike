@@ -615,6 +615,7 @@ if command -v getenforce >/dev/null && [[ $(getenforce) == Enforcing ]]; then
 fi
 "$PY" - "$scratch" <<'PY'
 from pathlib import Path
+import json
 import sys
 from modules.container_manager import (
     STATIC_IMAGE, PE_IMAGE, CLAM_IMAGE, IMAGE, INPUT,
@@ -644,10 +645,18 @@ rules.mkdir()
     'rule VenomStrikeInstallerCheck { strings: $a = "VenomStrike installer smoke test" condition: $a }\n'
 )
 test(PE_IMAGE, ["python3", "-c", "import pefile"])
+# Execute the actual inspector as the same unprivileged user as production.
+# The harmless text file is deliberately not a PE: a JSON rejection is expected.
+output = test(PE_IMAGE, ["python3", "/opt/inspect_pe.py", INPUT])
+result = json.loads(output)
+if not isinstance(result, dict) or result.get("invalid") != "The submitted file is not a valid PE.":
+    raise RuntimeError("PE inspector did not reject the harmless non-PE test file as expected.")
+print("[OK] PE inspector executes and rejects non-PE input", flush=True)
+
 output = test(PE_IMAGE, ["yara", "/rules/check.yar", INPUT], rules=rules)
 if "VenomStrikeInstallerCheck" not in output:
     raise RuntimeError("YARA did not match the harmless test string.")
-print("[OK] PE inspection dependency and YARA", flush=True)
+print("[OK] YARA rule matching", flush=True)
 
 output = test(CLAM_IMAGE, ["clamscan", "--no-summary", "--", INPUT],
               timeout=180, memory_mb=4096, database="/var/lib/clamav")
