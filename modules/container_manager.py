@@ -17,6 +17,10 @@ CRUN = '/usr/bin/crun'
 class ContainerError(RuntimeError):
     pass
 
+class UnsupportedEmulationError(ContainerError):
+    """The emulator explicitly rejected the sample's execution format."""
+
+
 class ContainerCleanupError(ContainerError):
     """The container or its client could not be confirmed stopped."""
 
@@ -154,7 +158,16 @@ def run_emulator(sample):
         timeout=180, max_output=MAX_REPORT + 4*1024*1024,
         stream_limits=(MAX_REPORT, 4*1024*1024), raw=True)
     if result.returncode:
-        raise ContainerError(f'Speakeasy exit {result.returncode}: ' + result.stderr[:4096].decode(errors='replace'))
+        diagnostic = result.stderr.decode(errors='replace')
+        rejection = '.net assemblies are not currently supported'
+        # Match the engine's diagnosis, not an arbitrary sample string or
+        # an "unsupported API" error from an otherwise compatible binary.
+        if result.returncode == 1 and any(
+                line.strip().casefold() == rejection or
+                line.strip().casefold().endswith('finished emulating error: ' + rejection)
+                for line in diagnostic.splitlines()):
+            raise UnsupportedEmulationError('Speakeasy does not support .NET assembly emulation.')
+        raise ContainerError(f'Speakeasy exit {result.returncode}: ' + diagnostic[:4096])
     return result.stdout
 
 STATIC_IMAGE = 'localhost/venomstrike-static:latest'

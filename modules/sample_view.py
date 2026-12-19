@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 from .scoring_engine import assessment, local_yara_matches, emulation_scoring_summary
 
-VERSION = 2
+VERSION = 3
 CAPE_VERSION = 3  # Invalidate only the previous CAPE artifact projection.
 MAX_JSON = 256 * 1024 * 1024
 
@@ -147,7 +147,7 @@ def project_cape(report):
                 duration=mapping(report.get('info')).get('duration'))
 
 def project_emulation(report):
-    runs = [r for r in items(report.get('runs')) if isinstance(r,dict)]
+    runs = [r for r in items(report.get('runs', report.get('entry_points'))) if isinstance(r,dict)]
     counts = Counter()
     errors = Counter()
     api = Counter()
@@ -216,7 +216,8 @@ def build_view(sample, directory, reports):
     stats = mapping(cape.get('statistics'))
     warnings = []
     dynamic = read_projection(directory,'cape.json',project_cape,warnings)
-    emulation = read_projection(directory,'speakeasy.json',project_emulation,warnings)
+    emulation_available = sample.get('speakeasy_status') in (None, 'reported', 'partial')
+    emulation = read_projection(directory,'speakeasy.json',project_emulation,warnings) if emulation_available else {}
     # Don't count mirrored AV data from both reports.
     signatures = list(dict.fromkeys(x for x in items(av.get('signatures')) if isinstance(x,str)))
     rule_names = local_yara_matches(sample)
@@ -244,7 +245,8 @@ def build_view(sample, directory, reports):
                                    'skipped' if record.get('status') == 'skipped' else 'unavailable')
         entry['archive_reason'] = record.get('reason') if is_payload else None
     available_reports = {key: filename for key,filename in reports.items()
-                         if not (directory/filename).is_symlink() and (directory/filename).is_file()}
+                         if (key != 'emulation' or emulation_available)
+                         and not (directory/filename).is_symlink() and (directory/filename).is_file()}
     risk = assessment(sample)
     return dict(verdict=risk["verdict"], risk=risk, detections=detections, av=av, av_signatures=signatures,
                 yara=list(dict.fromkeys(rule_names)), signatures=signatures_behavior, stats=stats,

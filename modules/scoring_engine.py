@@ -103,12 +103,13 @@ def local_score(sample):
         evidence.append({'label':'High section entropy (weak indicator; compression is possible)', 'points':0.5})
 
     emulation = mapping(mapping(sample.get('speakeasy_summary')).get('scoring'))
-    emu_scored = (sample.get('speakeasy_status') == 'reported'
+    emu_scored = (sample.get('speakeasy_status') in ('reported', 'partial')
                   and emulation.get('version') == VERSION
                   and emulation.get('observed_api_events') is True)
     strong = False
     if emu_scored:
-        coverage.append('Emulation API events')
+        coverage.append('Emulation API events (partial)' if sample.get('speakeasy_status') == 'partial'
+                        else 'Emulation API events')
         signals = {x for x in items(emulation.get('signals')) if isinstance(x,str)}
         for key,(label,points) in _EMULATION_GROUPS.items():
             if key in signals:
