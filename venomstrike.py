@@ -21,7 +21,6 @@ import json
 import re
 import subprocess
 import shutil
-import tempfile
 import time
 import signal
 import secrets
@@ -43,7 +42,7 @@ from modules.cape_parser import process_report, CapeParserError
 from modules.sample_repository import get_dashboard_samples, get_statistics, get_sample, get_samples
 from modules.cape_manager import (cape_session, CapeManagerError, session, check_cape_availability)
 from modules.queue_manager import AnalysisQueue, ShutdownConflict
-from modules.shutdown_gate import ShutdownGate
+from modules.shutdown_gate import ShutdownGate, ShutdownRequestHandler
 from modules.archive_manager import archive_sample, verify_archive
 from modules.clamav_scanner import scan_clamav
 from modules.container_manager import (check_speakeasy_availability, check_image_availability, run_isolated, ContainerError, STATIC_IMAGE, PE_IMAGE, CLAM_IMAGE, INPUT)
@@ -882,11 +881,9 @@ def submit_sample():
         filename = "sample.bin"
 
     try:
-        with tempfile.TemporaryDirectory(
-            prefix="venomstrike_"
-        ) as temp_dir:
+        with analysis_queue.upload_workspace() as temp_dir:
 
-            sample_path = Path(temp_dir) / filename
+            sample_path = temp_dir / filename
 
             uploaded_file.save(str(sample_path))
 
@@ -927,6 +924,7 @@ def file_too_large(error):
 def signal_backend_shutdown():
     """Use the existing SIGTERM handler, only after the HTTP response closes."""
     if shutdown_gate.claim_signal():
+        # Stop listening. main() drains existing operations before cleanup.
         os.kill(os.getpid(), signal.SIGTERM)
 
 
@@ -951,7 +949,7 @@ def shutdown():
     }, 202)
     response.headers["Cache-Control"] = "no-store"
     try:
-        shutdown_gate.begin(analysis_queue)
+        shutdown_gate.begin(analysis_queue, interrupt=request.form.get("interrupt") == "yes")
     except ShutdownConflict as error:
         return {"message": str(error)}, 409
     except Exception as error:
@@ -987,19 +985,31 @@ def main():
     os.umask(0o077)
     analysis_queue = AnalysisQueue(script / "Queue", analyze_sample, verify_queued_archive, recover=recover_containers)
     signal.signal(signal.SIGTERM, handle_shutdown_signal)
+    exit_status = 0
     try:
         print("[VenomStrike] http://127.0.0.1:8080/ (CAPE on demand)")
         app.run(host="127.0.0.1", port=8080, debug=False,
-                use_reloader=False, threaded=True)
+                use_reloader=False, threaded=True, request_handler=ShutdownRequestHandler)
     except KeyboardInterrupt:
         print("[VenomStrike] Shutdown requested. Cancelling current analysis and waiting for cleanup...")
     finally:
-        analysis_queue.close()
+        # External SIGTERM/Ctrl+C follows the same cleanup contract as the UI.
+        shutdown_gate.seal()
+        analysis_queue.begin_shutdown_interrupting()
+        shutdown_gate.wait_idle()
         try:
-            session.close()
-        except CapeManagerError as error:
-            print(f"[CAPE] {error}", file=sys.stderr)
-    return 0
+            analysis_queue.close(recover=recover_containers)
+            print("[VenomStrike] Temporary uploads and tracked containers cleaned.")
+        except Exception as error:
+            exit_status = 1
+            print(f"[SHUTDOWN] Cleanup not confirmed: {error}", file=sys.stderr)
+        finally:
+            try:
+                session.close()
+            except CapeManagerError as error:
+                exit_status = 1
+                print(f"[CAPE] {error}", file=sys.stderr)
+    return exit_status
 
 
 if __name__ == "__main__":
