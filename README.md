@@ -4,9 +4,30 @@
 
 <br>
 
-# VenomStrike 1.0 — by 5kidRo0t | Code generation and development in collaboration with ChatGPT (OpenAI)
+# VenomStrike 1.1 — by 5kidRo0t | Code generation and development in collaboration with ChatGPT (OpenAI)
 
 Free and open-source malware analysis platform for GNU/Linux · GPL-3.0
+
+## 🇪🇸 Novedades de VenomStrike 1.1
+
+Esta versión mejora la gestión del almacenamiento y permite seguir el progreso de los análisis directamente desde la página principal.
+
+### 📦 Gestión de payloads
+
+- Eliminación individual de los archivos ZIP de los payloads extraídos por CAPE Sandbox, con confirmación previa.
+- Visualización del tamaño original del payload y del tamaño real del ZIP almacenado.
+- Aviso en rojo cuando un ZIP supera los **5 MB**, con la recomendación de eliminarlo para liberar espacio.
+- Conservación del SHA-256 y de los metadatos de los payloads eliminados. Los informes y las demás evidencias no se eliminan.
+- La eliminación es una decisión del analista: no se borran payloads automáticamente.
+
+### ⏳ Progreso de análisis en tiempo real
+
+- Indicador circular con porcentaje en la página principal, sin necesidad de abrir la cola de análisis.
+- Actualización automática cada 2 segundos e identificación de la fase de análisis en curso.
+- Progreso adaptado a los cuatro modos de análisis: estático, estático + Speakeasy, estático + CAPE y análisis completo.
+- Recarga automática de la página al finalizar un análisis, sin necesidad de pulsar **Refresh status**.
+
+El porcentaje se basa en las etapas del análisis, no es una estimación del tiempo restante. Puede permanecer estable durante fases de duración variable.
 
 ## 🇪🇸 ¿Cómo instalar VenomStrike?
 
@@ -67,13 +88,34 @@ VenomStrike es una plataforma local de análisis e investigación de malware cen
 ### ⚠️ Aviso de seguridad y errores
 
 > [!WARNING]
-> Esta es la primera versión oficial (1.0) y puede contener errores. Se han tomado medidas para reducir el riesgo mediante contenedores Rootless Podman sin acceso a la red, restricciones de permisos y límites de recursos. Sin embargo, ningún aislamiento garantiza una seguridad absoluta. Se recomienda analizar muestras en un entorno dedicado y aislado.
+> VenomStrike 1.1 se encuentra en desarrollo activo y puede contener errores. Se han tomado medidas para reducir el riesgo mediante contenedores Rootless Podman sin acceso a la red, restricciones de permisos y límites de recursos. Sin embargo, ningún aislamiento garantiza una seguridad absoluta. Se recomienda analizar muestras en un entorno dedicado y aislado.
 
 El software se distribuye tal cual, sin garantías. En la medida permitida por la legislación aplicable, el autor no se hace responsable de daños derivados del uso de VenomStrike ni de su utilización indebida.
 
 Si encuentras un error, puedes comunicarlo a **[skidoxroot@gmail.com](mailto:skidoxroot@gmail.com)**. Incluye la distribución, la versión y los mensajes de error, sin adjuntar muestras de malware.
 
 ---
+
+## 🇬🇧 What's new in VenomStrike 1.1
+
+This release improves storage management and allows analysts to monitor analysis progress directly from the main dashboard.
+
+### 📦 Payload management
+
+- Individual deletion of ZIP archives containing payloads extracted by CAPE Sandbox, with explicit confirmation.
+- Display of both the original payload size and the actual stored ZIP size.
+- Red warning when a ZIP archive exceeds **5 MB**, suggesting its removal to free up disk space.
+- SHA-256 hashes and metadata are retained for deleted payloads. Reports and other evidence are not removed.
+- Deletion remains the analyst's choice: payloads are never deleted automatically by this feature.
+
+### ⏳ Real-time analysis progress
+
+- Circular percentage indicator on the main dashboard, without opening the analysis queue.
+- Automatic updates every 2 seconds, with the current analysis stage displayed.
+- Progress adapted to all four analysis modes: static, static + Speakeasy, static + CAPE and full analysis.
+- Automatic dashboard refresh when an analysis finishes, eliminating the need to click **Refresh status**.
+
+The percentage is based on analysis stages rather than an estimate of the remaining time. It may remain unchanged during stages with variable execution times.
 
 ## 🇬🇧 How to install VenomStrike
 
@@ -134,7 +176,7 @@ VenomStrike is a locally hosted malware analysis and research platform focused o
 ### ⚠️ Security notice and bug reports
 
 > [!WARNING]
-> This is the first official release (1.0) and may contain bugs. Security measures include network-isolated Rootless Podman containers, restricted permissions and resource limits. However, no isolation mechanism guarantees absolute security. Use a dedicated, isolated analysis environment.
+> VenomStrike 1.1 is under active development and may contain bugs. Security measures include network-isolated Rootless Podman containers, restricted permissions and resource limits. However, no isolation mechanism guarantees absolute security. Use a dedicated, isolated analysis environment.
 
 The software is provided as is, without warranties. To the extent permitted by applicable law, the author is not responsible for damage resulting from its use or misuse.
 

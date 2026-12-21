@@ -219,3 +219,113 @@ shutdownForm.addEventListener("submit", async event => {
     shutdownConfirm.disabled = false;
     shutdownCancel.disabled = false;
 });
+
+// Live analysis progress: read a lightweight status snapshot, never reload
+// while the user is editing a form or confirming a different operation.
+const analysisCard = document.getElementById("analysis-progress-card");
+const analysisRing = document.getElementById("analysis-progress-ring");
+const analysisFill = document.getElementById("analysis-progress-fill");
+const analysisValue = document.getElementById("analysis-progress-value");
+const analysisStage = document.getElementById("analysis-progress-stage");
+const analysisFilename = document.getElementById("analysis-progress-filename");
+const analysisMode = document.getElementById("analysis-progress-mode");
+const analysisWaiting = document.getElementById("analysis-progress-waiting");
+const modeLabels = {
+    static: "Static only", speakeasy: "Static + Speakeasy",
+    cape: "Static + CAPE", full: "Full analysis"
+};
+const initialRevision = analysisCard.dataset.revision;
+const searchForm = document.querySelector(".search-form");
+const initialSearch = new URLSearchParams(new FormData(searchForm)).toString();
+const searchEdited = () => new URLSearchParams(new FormData(searchForm)).toString() !== initialSearch;
+let terminalUpdate = null;
+let refreshAfter = 0;
+let refreshPending = false;
+let refreshing = false;
+function setText(element, value) {
+    if (element.textContent !== value) element.textContent = value;
+}
+function renderAnalysisProgress(snapshot) {
+    const job = snapshot.job;
+    setText(document.getElementById("queue-count"), `Queue (${snapshot.active_count})`);
+    document.getElementById("queue-active-dot").hidden = !snapshot.active_count;
+    analysisCard.hidden = !job && !refreshPending;
+    if (job) {
+        const percent = Math.max(0, Math.min(99, Number(job.progress) || 0));
+        analysisRing.setAttribute("aria-valuenow", String(percent));
+        analysisFill.setAttribute("stroke-dashoffset", String(100 - percent));
+        setText(analysisValue, `${percent}%`);
+        setText(analysisFilename, job.filename);
+        setText(analysisMode, modeLabels[job.mode] || job.mode);
+        const stage = job.status === "cancelling" ? "Cancelling · waiting for cleanup"
+            : job.status === "pending" ? (snapshot.blocked ? "Queue blocked · cleanup not confirmed" : "Waiting to start")
+            : job.stage || "Preparing sample";
+        setText(analysisStage, stage);
+        const waiting = snapshot.pending_count - (job.status === "pending" ? 1 : 0);
+        setText(analysisWaiting, waiting ? `${waiting} additional sample(s) waiting` : "");
+    } else if (refreshPending) {
+        if (terminalUpdate) {
+            const percent = terminalUpdate.progress;
+            analysisRing.setAttribute("aria-valuenow", String(percent));
+            analysisFill.setAttribute("stroke-dashoffset", String(100 - percent));
+            setText(analysisValue, `${percent}%`);
+            setText(analysisFilename, terminalUpdate.filename);
+            setText(analysisMode, "");
+            setText(analysisStage, terminalUpdate.status === "partial"
+                ? "Finished with warnings" : "Analysis " + terminalUpdate.status);
+        } else setText(analysisStage, "Analysis state updated");
+    }
+    if (refreshPending) {
+        setText(analysisWaiting, canRefreshDashboard() ? "Refreshing dashboard…"
+            : "Dashboard update pending until you finish the current interaction.");
+    }
+}
+function canRefreshDashboard() {
+    return !sampleInput.files.length && !start.disabled && !selecting && !searchEdited()
+        && !shutdownInProgress && !cleanupDialog.open && !deletionDialog.open
+        && !shutdownDialog.open && !searchForm.contains(document.activeElement);
+}
+function refreshDashboard() {
+    if (!refreshPending || refreshing || Date.now() < refreshAfter || !canRefreshDashboard()) return false;
+    refreshing = true;
+    const url = new URL(window.location.href);
+    // Keep filters and pagination. Keep the queue open only if the user
+    // explicitly has it open; submitting never opens the queue.
+    if (queue.open) {
+        if (!url.searchParams.has("job")) url.searchParams.set("job", "queue");
+    } else url.searchParams.delete("job");
+    if (terminalUpdate) {
+        const status = terminalUpdate.status === "partial" ? "finished with warnings" : terminalUpdate.status;
+        url.searchParams.set("message", `${terminalUpdate.filename}: analysis ${status}.`);
+    } else url.searchParams.delete("message");
+    if (url.href === window.location.href) window.location.reload();
+    else window.location.replace(url.href);
+    return true;
+}
+async function pollAnalysisProgress() {
+    if (refreshing) return;
+    if (!shutdownInProgress) {
+        try {
+            const response = await fetch(analysisCard.dataset.url, {
+                credentials: "same-origin", cache: "no-store",
+                headers: {"X-CSRF-Token": form.elements.csrf_token.value},
+                signal: AbortSignal.timeout(10000)
+            });
+            if (!response.ok) throw new Error("Status unavailable");
+            const snapshot = await response.json();
+            if (snapshot.revision !== initialRevision && !refreshPending) {
+                refreshPending = true;
+                const latest = snapshot.last_terminal;
+                if (latest && latest.seq > Number(analysisCard.dataset.lastTerminalSeq)) terminalUpdate = latest;
+                // Let the completed ring reach 100% before navigating.
+                refreshAfter = Date.now() + (terminalUpdate && !snapshot.job ? 600 : 0);
+            }
+            renderAnalysisProgress(snapshot);
+            if (refreshDashboard()) return;
+        } catch {
+            if (!analysisCard.hidden) setText(analysisWaiting, "Status unavailable · retrying automatically.");
+        }
+    }
+    setTimeout(pollAnalysisProgress, 2000);
+}
+pollAnalysisProgress();

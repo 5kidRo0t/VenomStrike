@@ -6,6 +6,7 @@ import tempfile
 import re
 from collections import Counter
 from pathlib import Path
+from .report_storage import payload_info
 from .scoring_engine import assessment, local_yara_matches, emulation_scoring_summary
 
 VERSION = 3
@@ -262,19 +263,31 @@ def build_view(sample, directory, reports):
     signatures_behavior = [x for x in items(cape.get('signatures')) if isinstance(x,dict)]
     signatures_behavior.sort(key=lambda x: number(x.get('severity')) or 0,reverse=True)
     manifest = mapping(sample.get('artifact_archives'))
-    entries = dynamic.get('artifacts',[])
+    entries = dynamic.setdefault('artifacts', [])
+    # Explicit manifest entries remain manageable if the full CAPE report
+    # or its compact projection is no longer available.
+    projected = {entry['sha256'] for entry in entries if entry.get('kind') == 'Payload'}
+    for digest, record in manifest.items():
+        if (digest not in projected and isinstance(digest, str)
+                and re.fullmatch(r'[a-f0-9]{64}', digest)
+                and isinstance(record, dict) and record.get('kind') == 'payload'
+                and record.get('status') in ('verified', 'deleted')):
+            entries.append(dict(kind='Payload', sha256=digest, size=number(record.get('size')),
+                                names=[], name_source='', alternative_name='', type='', classification=''))
     # Payloads first so their download actions are visible even when there are
     # many dropped-file metadata records. Preserve ordering within each group.
     entries.sort(key=lambda entry: entry.get('kind') != 'Payload')
     for entry in entries:
         digest = entry['sha256']
-        file = directory / 'artifacts' / (digest + '.zip')
         record = mapping(manifest.get(digest))
         is_payload = entry.get('kind') == 'Payload'
-        entry['available'] = (is_payload and record.get('kind') in (None,'payload') and record.get('status') == 'verified' and
-                              not file.parent.is_symlink() and not file.is_symlink() and file.is_file())
+        entry['archive_file'] = (payload_info(directory.parent, directory.name, digest)
+                                 if is_payload and record.get('kind') in (None, 'payload')
+                                 and record.get('status') == 'verified' else None)
+        entry['available'] = bool(entry['archive_file'])
         entry['archive_status'] = ('metadata_only' if not is_payload else
                                    'verified' if entry['available'] else
+                                   'deleted' if record.get('status') == 'deleted' else
                                    'skipped' if record.get('status') == 'skipped' else 'unavailable')
         entry['archive_reason'] = record.get('reason') if is_payload else None
     available_reports = {key: filename for key,filename in reports.items()

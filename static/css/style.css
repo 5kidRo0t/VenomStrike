@@ -398,3 +398,24 @@ dialog h2 {
 .sample-archive-info{display:grid;gap:4px;min-width:0}
 .sample-archive-info code{font-size:11px;overflow-wrap:anywhere}
 .reader-storage-warning{padding:10px 20px;border-bottom:1px solid #57333a;background:#25131a}
+
+/* Payload archive storage */
+.artifact-table .large-file-name,.artifact-table .large-file-name .stored-file-size{color:#ff5969}
+.payload-storage{display:grid;gap:6px;min-width:110px}
+.payload-zip-size{font-size:11px;overflow-wrap:anywhere}
+.payload-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+
+/* Live analysis progress on the dashboard */
+.analysis-progress-card{display:flex;align-items:center;gap:22px;padding:15px 22px;margin-bottom:20px;--accent:var(--cyan);border-color:#347e85}
+.analysis-progress-ring{position:relative;width:106px;height:106px;flex:none;display:grid;place-items:center}
+.analysis-progress-ring svg{width:100%;height:100%;transform:rotate(-90deg);position:absolute;inset:0;fill:none;stroke-width:7}
+.progress-track{stroke:#25333e}
+.progress-fill{stroke:var(--cyan);stroke-linecap:round;filter:drop-shadow(0 0 4px #19e9ee80);transition:stroke-dashoffset .45s ease}
+.analysis-progress-ring strong{font-size:25px;font-variant-numeric:tabular-nums;color:var(--cyan);position:relative}
+.analysis-progress-info{min-width:0;flex:1}
+.analysis-progress-info h2{margin:0 0 4px;font-size:17px}
+#analysis-progress-filename{font-size:16px;overflow-wrap:anywhere}
+.analysis-progress-info p{margin:3px 0}
+.analysis-progress-stage{color:var(--cyan);font-weight:700;overflow-wrap:anywhere}
+@media(max-width:480px){.analysis-progress-card{gap:12px;padding:12px}.analysis-progress-ring{width:80px;height:80px}.analysis-progress-ring strong{font-size:19px}}
+@media(prefers-reduced-motion:reduce){.progress-fill{transition:none}}

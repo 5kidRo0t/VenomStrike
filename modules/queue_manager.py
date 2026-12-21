@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from datetime import datetime, timezone
 from contextlib import closing, contextmanager
+from .analysis_progress import progress_scope, report_stage
 from .cancellation import AnalysisCancelled, cancellation_scope
 from .container_manager import ContainerCleanupError
 
@@ -51,6 +52,12 @@ class AnalysisQueue:
                 db.execute('CREATE TABLE IF NOT EXISTS jobs (seq INTEGER PRIMARY KEY, id TEXT UNIQUE, filename TEXT, mode TEXT, status TEXT, sha256 TEXT, error TEXT, created_at TEXT)')
                 if 'created_at' not in {row[1] for row in db.execute('PRAGMA table_info(jobs)')}:
                     db.execute('ALTER TABLE jobs ADD COLUMN created_at TEXT')
+                columns = {row[1] for row in db.execute('PRAGMA table_info(jobs)')}
+                if 'progress' not in columns:
+                    db.execute('ALTER TABLE jobs ADD COLUMN progress INTEGER NOT NULL DEFAULT 0')
+                    db.execute("UPDATE jobs SET progress=100 WHERE status IN ('completed','partial')")
+                if 'stage' not in columns:
+                    db.execute("ALTER TABLE jobs ADD COLUMN stage TEXT NOT NULL DEFAULT ''")
                 # Never silently restart an analysis after an abnormal termination.
                 db.execute("UPDATE jobs SET status='interrupted',error='Previous session ended unexpectedly; raw copy retained.' WHERE status IN ('running','cancelling')")
             self.db.chmod(0o600)
@@ -152,6 +159,13 @@ class AnalysisQueue:
             self._remove_raw(job)
             db.execute('DELETE FROM jobs WHERE id=?', (job,))
 
+    def _record_progress(self, job_id, percent, stage):
+        with closing(self.connect()) as db, db:
+            db.execute("""UPDATE jobs SET progress=?,stage=?
+                          WHERE id=? AND status='running' AND progress<=?
+                          AND (progress<>? OR stage<>?)""",
+                       (percent, stage, job_id, percent, percent, stage))
+
     def run(self):
         while not self.stop.is_set():
             with self.guard, closing(self.connect()) as db, db:
@@ -160,7 +174,7 @@ class AnalysisQueue:
                 if row:
                     self.current_id = row['id']
                     self.current_cancel = threading.Event()
-                    db.execute("UPDATE jobs SET status='running' WHERE id=?", (row['id'],))
+                    db.execute("UPDATE jobs SET status='running',progress=0,stage='Preparing sample' WHERE id=?", (row['id'],))
             if not row:
                 self.wake.wait(1)
                 self.wake.clear()
@@ -169,7 +183,8 @@ class AnalysisQueue:
             status, digest, error = 'failed', row['sha256'], None
             verified = False
             try:
-                with cancellation_scope(self.current_cancel):
+                with cancellation_scope(self.current_cancel), progress_scope(
+                        row['mode'], lambda percent, stage: self._record_progress(row['id'], percent, stage)):
                     result = self.analyze(folder / row['filename'], use_cape=row['mode'] in ('cape','full'),
                                           use_speakeasy=row['mode'] in ('speakeasy','full'), created_at=row['created_at'])
                     complete = result['static_status']=='completed' and (row['mode'] not in ('cape','full') or
@@ -179,6 +194,7 @@ class AnalysisQueue:
                     digest = result['sha256']
                     error = '; '.join(str(e) for e in (result.get('cape_error') if row['mode'] in ('cape','full') else None,
                             result.get('speakeasy_error') if row['mode'] in ('speakeasy','full') else None) if e) or None
+                    report_stage("finalize")
             except AnalysisCancelled:
                 status = 'cancelled'
             except ContainerCleanupError as exc:
@@ -209,7 +225,10 @@ class AnalysisQueue:
                         status = 'failed'
                         error = f'{error + "; " if error else ""}Raw copy cleanup failed: {exc}'
                 with closing(self.connect()) as db, db:
-                    db.execute('UPDATE jobs SET status=?,sha256=?,error=? WHERE id=?', (status,digest,error,row['id']))
+                    db.execute('''UPDATE jobs SET status=?,sha256=?,error=?,
+                                  progress=CASE WHEN ? IN ('completed','partial') THEN 100 ELSE progress END,
+                                  stage=? WHERE id=?''',
+                               (status,digest,error,status,status.capitalize(),row['id']))
                 self.current_id = self.current_cancel = None
 
     def begin_shutdown_if_idle(self):

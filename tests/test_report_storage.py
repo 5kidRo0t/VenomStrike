@@ -136,6 +136,66 @@ class ReportStorageTests(unittest.TestCase):
         self.assertIn(b"Fixture", page.data)
         self.assertTrue((artifacts / (digest + ".zip")).is_file())
 
+    def payload_fixture(self, size, kind="payload", legacy=False):
+        digest = hashlib.sha256(f"harmless {size}".encode()).hexdigest()
+        records = self.metadata.setdefault("artifact_archives", {})
+        records[digest] = {"status": "verified", "size": size}
+        if not legacy:
+            records[digest]["kind"] = kind
+        self.meta.write_text(json.dumps(self.metadata))
+        artifacts = self.folder / "artifacts"
+        artifacts.mkdir(exist_ok=True)
+        archive = artifacts / (digest + ".zip")
+        with archive.open("wb") as stream:
+            stream.truncate(size)
+        report = self.folder / "cape.json"
+        data = json.loads(report.read_text()) if report.exists() else {"CAPE":{"payloads":[]}, "dropped":[]}
+        records = data["CAPE"]["payloads"] if kind == "payload" else data["dropped"]
+        records.append({"sha256":digest, "name":"fixture.dll", "size":size})
+        report.write_text(json.dumps(data))
+        return digest, archive
+
+    def test_payload_zip_deletion_preserves_metadata_and_other_files(self):
+        small, small_zip = self.payload_fixture(LARGE_FILE_BYTES)
+        large, large_zip = self.payload_fixture(LARGE_FILE_BYTES + 1, legacy=True)
+        page = self.get()
+        self.assertIn(b"5,000,001 bytes", page.data)
+        self.assertEqual(page.data.count(b"Over 5 MB"), 1)
+        self.assertIn(("payload-" + small).encode(), page.data)
+        self.assertIn(("payload-" + large).encode(), page.data)
+        self.assertEqual(self.delete("dynamic").status_code, 303)
+        self.assertEqual(self.delete("payload-" + large).status_code, 303)
+        self.assertFalse(large_zip.exists())
+        self.assertTrue(small_zip.exists())
+        self.assertTrue(self.archive.exists())
+        self.assertEqual(self.index.read_text(), self.sha256 + "\n")
+        meta = json.loads(self.meta.read_text())
+        self.assertEqual(meta["artifact_archives"][large]["status"], "deleted")
+        self.assertEqual(meta["artifact_archives"][large]["deleted_zip_size"], LARGE_FILE_BYTES + 1)
+        self.assertEqual(meta["cape_summary"], self.metadata["cape_summary"])
+        self.assertIn("Deleted · metadata retained".encode(), self.get().data)
+        self.assertIn(large.encode(), self.get().data)
+        self.assertEqual(self.client.post(self.url + "/artifact/" + large, base_url=self.base,
+            data={"csrf_token": venomstrike.csrf_token}).status_code, 404)
+        self.assertEqual(self.delete("payload-" + large).status_code, 404)
+
+    def test_payload_security_and_dropped_file(self):
+        digest, archive = self.payload_fixture(123)
+        dropped, dropped_zip = self.payload_fixture(124, kind="dropped")
+        key = "payload-" + digest
+        self.assertEqual(self.delete(key, token="wrong").status_code, 403)
+        self.assertEqual(self.delete(key, confirmed="no").status_code, 400)
+        self.assertEqual(self.delete("payload-" + dropped).status_code, 404)
+        self.assertTrue(dropped_zip.exists())
+        self.jobs.append({"sha256": self.sha256, "status": "running"})
+        self.assertEqual(self.delete(key).status_code, 409)
+        self.jobs.clear()
+        archive.unlink()
+        archive.symlink_to(self.archive)
+        self.assertEqual(self.delete(key).status_code, 404)
+        self.assertTrue(archive.is_symlink())
+        self.assertTrue(self.archive.exists())
+
     def test_large_zip_warning_and_deletion(self):
         with self.archive.open("ab") as stream:
             stream.truncate(LARGE_FILE_BYTES + 1)

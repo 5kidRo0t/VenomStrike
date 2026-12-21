@@ -11,6 +11,7 @@ from pathlib import Path
 
 import requests
 from .cancellation import checkpoint, wait
+from .analysis_progress import report_stage
 
 
 CAPE_API_URL = "http://127.0.0.1:8000/apiv2"
@@ -238,6 +239,10 @@ def wait_for_analysis(task_id):
         status = get_task_status(task_id)
 
         print(f"[CAPE] Task {task_id}: {status}")
+        # CAPE provides a state, not an actual percentage of its execution.
+        labels = {"pending": "CAPE: waiting for sandbox", "running": "CAPE: running sample",
+                  "completed": "CAPE: processing results", "reported": "CAPE: report ready"}
+        report_stage("cape_wait", labels.get(status, "Waiting for CAPE analysis"))
 
         if status == "reported":
             return True

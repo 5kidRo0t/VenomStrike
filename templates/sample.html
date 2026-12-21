@@ -152,7 +152,7 @@
         {% macro artifact_rows(entries) -%}{% for artifact in entries %}<tr>
           <td class="artifact-info">
             <span class="artifact-kind">{{ artifact.kind }}</span>
-            <strong class="artifact-name">{{ artifact.names|join(', ') or 'Name not reported' }}{% if artifact.name_source %} <span class="artifact-name-source" title="Reported metadata; filename not independently verified">· {{ artifact.name_source }}</span>{% endif %}</strong>
+            <strong class="artifact-name{% if artifact.archive_file and artifact.archive_file.large %} large-file-name{% endif %}">{{ artifact.names|join(', ') or 'Name not reported' }}{% if artifact.name_source %} <span class="artifact-name-source" title="Reported metadata; filename not independently verified">· {{ artifact.name_source }}</span>{% endif %}</strong>
             {% if artifact.alternative_name %}<span class="artifact-alias">PE original filename: {{ artifact.alternative_name }}</span>{% endif %}
             {% if artifact.classification %}<span class="artifact-classification">{{ artifact.classification }}</span>{% endif %}
             {% if artifact.type %}<span class="artifact-filetype">{{ artifact.type }}</span>{% elif not artifact.classification %}<span class="artifact-filetype">File type not reported</span>{% endif %}
@@ -160,15 +160,22 @@
           </td>
           <td>{{ '{:,}'.format(artifact.size) if artifact.size is not none else '—' }}<small> bytes</small></td>
           <td>{% if artifact.available %}
+            <div class="payload-storage">
+            <span class="payload-zip-size{% if artifact.archive_file.large %} large-file-name{% endif %}">ZIP: {{ file_size(artifact.archive_file) }}</span>
+            {% if artifact.archive_file.large %}{{ large_warning() }}{% endif %}
+            <div class="payload-actions">
             <form method="post" action="{{ url_for('download_artifact',sha256=result.sha256,digest=artifact.sha256) }}">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <button type="submit" class="secondary small-button">Download ZIP</button>
             </form>
+            {{ delete_button(result.sha256,'payload-' ~ artifact.sha256,artifact.archive_file.filename,csrf_token,can_delete,artifact.archive_file.large) }}
+            </div></div>
+          {% elif artifact.archive_status == 'deleted' %}<span class="muted small">Deleted · metadata retained</span>
           {% elif artifact.archive_status == 'metadata_only' %}<span class="muted small">Metadata only</span>
           {% elif artifact.archive_status == 'skipped' %}<span class="muted small" title="{{ artifact.archive_reason or '' }}">Size / count limit</span>
           {% else %}<span class="muted small" title="{{ artifact.archive_reason or '' }}">Not archived</span>{% endif %}</td>
         </tr>{% endfor %}{%- endmacro %}
-        <div class="table-wrap"><table class="detail-table artifact-table"><thead><tr><th>Artifact / SHA256</th><th>Size</th><th>Archive</th></tr></thead><tbody>{{ artifact_rows(view.dynamic.artifacts[:8]) }}</tbody></table></div>
+        <div class="table-wrap"><table class="detail-table artifact-table"><thead><tr><th>Artifact / SHA256</th><th>Payload size</th><th>Archive</th></tr></thead><tbody>{{ artifact_rows(view.dynamic.artifacts[:8]) }}</tbody></table></div>
         {% if view.dynamic.artifacts|length > 8 %}<details class="detail-expand"><summary>Show remaining {{ view.dynamic.artifacts|length - 8 }} artifacts</summary><div class="table-wrap"><table class="detail-table artifact-table"><tbody>{{ artifact_rows(view.dynamic.artifacts[8:]) }}</tbody></table></div></details>{% endif %}
         {% if not archive_count %}<p class="muted small">No downloadable payload archives are available. Previously cleaned analyses cannot restore missing binaries.</p>{% endif %}
         {% else %}<p class="muted">No extracted artifact records available.</p>{% endif %}

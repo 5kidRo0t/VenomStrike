@@ -26,6 +26,33 @@
     {% endfor %}
   </section>
 
+  {% set current = analysis_progress.job %}
+  <section class="analysis-progress-card panel" id="analysis-progress-card"
+           data-url="{{ url_for('analysis_progress_status') }}"
+           data-revision="{{ analysis_progress.revision }}"
+           data-last-terminal-seq="{{ analysis_progress.last_terminal.seq if analysis_progress.last_terminal else 0 }}"
+           {% if not current %}hidden{% endif %} aria-labelledby="analysis-progress-title">
+    <div class="analysis-progress-ring" id="analysis-progress-ring" role="progressbar"
+         aria-label="Analysis progress" aria-valuemin="0" aria-valuemax="100"
+         aria-valuenow="{{ current.progress if current else 0 }}">
+      <svg viewBox="0 0 110 110" aria-hidden="true">
+        <circle class="progress-track" cx="55" cy="55" r="46"/>
+        <circle class="progress-fill" id="analysis-progress-fill" cx="55" cy="55" r="46"
+                pathLength="100" stroke-dasharray="100 100"
+                stroke-dashoffset="{{ 100 - current.progress if current else 100 }}"/>
+      </svg>
+      <strong id="analysis-progress-value" aria-hidden="true">{{ current.progress if current else 0 }}%</strong>
+    </div>
+    <div class="analysis-progress-info">
+      <h2 id="analysis-progress-title">Analysis progress</h2>
+      <strong id="analysis-progress-filename">{{ current.filename if current else '' }}</strong>
+      <p class="analysis-progress-stage" id="analysis-progress-stage" aria-live="polite">{{ current.stage or current.status|capitalize if current else '' }}</p>
+      <p class="muted small" id="analysis-progress-mode">{{ {'static':'Static only','speakeasy':'Static + Speakeasy','cape':'Static + CAPE','full':'Full analysis'}.get(current.mode,'') if current else '' }}</p>
+      <p class="muted small" id="analysis-progress-waiting"></p>
+      <p class="muted small">Based on analysis stages · Dashboard refreshes automatically when a job finishes.</p>
+    </div>
+  </section>
+
   <form class="submission" action="{{ url_for('submit_sample') }}" method="POST" enctype="multipart/form-data" id="submit-form">
     <input type="hidden" name="cape_cleanup_consent" id="cape-consent" value="">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -78,7 +105,7 @@
       <button class="secondary" type="submit">Search</button>
       {% if query or verdict != 'all' %}<a class="clear-link" href="{{ url_for('index', per_page=per_page) }}">Clear</a>{% endif %}
     </form>
-    <button class="queue-button" type="button" id="open-queue">{{ icon('queue') }} Queue ({{ active_count }}){% if active_count %}<span class="active-dot"></span>{% endif %}</button>
+    <button class="queue-button" type="button" id="open-queue">{{ icon('queue') }} <span id="queue-count">Queue ({{ active_count }})</span><span class="active-dot" id="queue-active-dot"{% if not active_count %} hidden{% endif %}></span></button>
     <button class="shutdown-button" type="button" id="open-shutdown" title="Stop VenomStrike and clean up its temporary resources">{{ icon('power') }} Shutdown</button>
   </div>
 

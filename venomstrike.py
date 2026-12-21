@@ -25,6 +25,7 @@ import time
 import signal
 import secrets
 import stat
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from flask import Flask, render_template, request
@@ -42,6 +43,7 @@ from modules.cape_parser import process_report, CapeParserError
 from modules.sample_repository import get_dashboard_samples, get_statistics, get_sample, get_samples
 from modules.cape_manager import (cape_session, CapeManagerError, session, check_cape_availability)
 from modules.queue_manager import AnalysisQueue, ShutdownConflict
+from modules.analysis_progress import report_stage, dashboard_progress
 from modules.shutdown_gate import ShutdownGate, ShutdownRequestHandler
 from modules.archive_manager import archive_sample, verify_archive
 from modules.clamav_scanner import scan_clamav
@@ -54,7 +56,7 @@ from modules.cancellation import checkpoint, AnalysisCancelled
 from modules.container_manager import recover_containers, ContainerCleanupError, UnsupportedEmulationError
 from modules.engine_state import active_images, prepare_metadata
 from modules.sample_view import build_view, read_projection, project_cape, project_emulation, retain_projection
-from modules.report_storage import inventory, unlink_file, LARGE_FILE_BYTES
+from modules.report_storage import inventory, unlink_file, unlink_payload, LARGE_FILE_BYTES
 from modules.artifact_manager import preserve_artifacts
 from modules.cape_parser import load_report
 storage_lock = RLock()
@@ -297,6 +299,7 @@ def analyze_with_hextopsy(sample, output_dir, previous=None):
     results = dict(previous or {})
     for tool, command in TOOLS.items():
         checkpoint()
+        report_stage(tool)
         if results.get(tool) == 'COMPLETED' and (output_dir / REPORTS[tool]).is_file():
             continue
         status, exit_code, stdout_data, stderr_data = 'ERROR', None, '', ''
@@ -351,10 +354,11 @@ def scan_with_yara_binary(yara_rules_folder, target_file):
     matches = []
     failed = False
 
-    for rule_file in yara_rules_folder.iterdir():
+    rule_files = [path for path in yara_rules_folder.iterdir()
+                  if path.suffix.lower() in (".yara", ".yar")]
+    for index, rule_file in enumerate(rule_files):
         checkpoint()
-        if rule_file.suffix.lower() not in (".yara", ".yar"):
-            continue
+        report_stage("yara", f"YARA scan ({index}/{len(rule_files)} rule files)", index / len(rule_files))
 
         try:
             result = run_isolated(PE_IMAGE, target_file, ['yara', '/rules/' + rule_file.name, INPUT], timeout=60, max_output=2*1024*1024, rules=yara_rules_folder)
@@ -451,7 +455,9 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
 
     # Authorize in the single queue worker before any sample analysis.
     if use_cape:
+        report_stage("prepare", "Waiting for CAPE authorization")
         session.authorize()
+    report_stage("prepare")
 
     for image in (STATIC_IMAGE, PE_IMAGE, CLAM_IMAGE):
         checkpoint()
@@ -494,6 +500,7 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
 
     checkpoint()
     # Refresh the local signature result on every submission, even cached analyses.
+    report_stage("clamav")
     metadata["clamav"] = scan_clamav(sample)
     if engines:
         metadata["analysis_engines"]["clamav"] = engines["clamav"]
@@ -502,6 +509,7 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
     if metadata.get("static_status") != "completed":
         try:
             results = analyze_with_hextopsy(sample, output_dir, metadata.get("hextopsy"))
+            report_stage("yara")
             if metadata.get("yara_status") == "COMPLETED" and (output_dir / "yara.txt").is_file():
                 matches, status = metadata.get("yara_matches", []), "COMPLETED"
             else:
@@ -531,6 +539,7 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
 
     checkpoint()
     if use_speakeasy:
+        report_stage("speakeasy")
         metadata["speakeasy_status"] = "running"
         if engines:
             metadata["analysis_engines"].pop("speakeasy", None)
@@ -562,6 +571,7 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
         return metadata
 
     try:
+        report_stage("cape_start")
         metadata["cape_cleanup_status"] = "pending"
         metadata["cape_evidence_status"] = "pending"
         write_json_report(metadata_path, metadata)
@@ -574,10 +584,13 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
                 metadata["cape_task_id"] = task_id
                 metadata["cape_status"] = "submitted"
                 write_json_report(metadata_path, metadata)
+                report_stage("cape_wait")
                 wait_for_analysis(task_id)
+            report_stage("cape_report")
             report_path = collect_cape_report(task_id, output_dir, sha256_hash)
             metadata["cape_summary"] = process_report(report_path, output_dir)
             checkpoint()
+            report_stage("cape_payloads")
             metadata["artifact_archives"] = preserve_artifacts(load_report(report_path), task_id, output_dir)
             preservation_failed = any(entry.get('status') not in ('verified', 'skipped') for entry in metadata["artifact_archives"].values())
             preservation_limited = any(entry.get('status') == 'skipped' for entry in metadata["artifact_archives"].values())
@@ -591,6 +604,7 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
                     raise OSError("Saved metadata verification failed")
             unresolved = any(other['sha256'] != sha256_hash and other.get('cape_cleanup_status') in
                              ('retained','pending','failed_or_unconfirmed') and other.get('cape_evidence_status') not in ('verified','limited') for other in get_samples())
+            report_stage("cape_cleanup")
             if preservation_failed or unresolved:
                 metadata["cape_cleanup_status"] = "retained"
                 metadata["cape_error"] = ("Some evidence could not be archived. CAPE data was retained; check the local payload API, archive verification and storage limits." if preservation_failed else "Another sample has unresolved CAPE evidence. Global cleanup was skipped.")
@@ -670,12 +684,27 @@ def index():
     selected = request.args.get("job")
     return render_template(
         "index.html", jobs=jobs, active_hashes=active, stored_hashes=stored_hashes,
+        analysis_progress=dashboard_progress(jobs),
         active_count=sum(job["status"] in ("pending", "running", "cancelling") for job in jobs),
         samples=samples[start:start + per_page], statistics=statistics,
         query=query, verdict=verdict, matched=matched, per_page=per_page,
         page=page, pages=pages, start=start, selected_job=selected,
         message=request.args.get("message"), queue_blocked=analysis_queue.blocked if analysis_queue else None
     )
+
+
+@app.route("/analysis-progress")
+def analysis_progress_status():
+    # Keep polling local/read-only and avoid rescanning the repository or CAPE.
+    if (request.host != "127.0.0.1:8080" or request.remote_addr != "127.0.0.1"
+            or not secrets.compare_digest(request.headers.get("X-CSRF-Token", "").encode("utf-8"),
+                                          csrf_token.encode("ascii"))):
+        abort(403)
+    snapshot = dashboard_progress(analysis_queue.jobs() if analysis_queue else [])
+    snapshot["blocked"] = bool(analysis_queue and analysis_queue.blocked)
+    response = make_response(snapshot)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def open_original_archive(sha256, sample):
@@ -799,14 +828,16 @@ def view_report(sha256, report_id):
 
 @app.route("/sample/<sha256>/stored-file/<file_id>/delete", methods=["POST"])
 def delete_stored_file(sha256, file_id):
-    """Delete an individual report or original ZIP, not the sample record."""
+    """Delete one report, original ZIP or verified payload ZIP."""
     if (os.geteuid() == 0 or request.host != "127.0.0.1:8080"
             or request.remote_addr != "127.0.0.1"
             or not secrets.compare_digest(request.form.get("csrf_token", "").encode("utf-8"), csrf_token.encode("ascii"))):
         abort(403)
     if not re.fullmatch(r"[a-f0-9]{64}", sha256):
         abort(404)
-    filename = stored_file_names(sha256).get(file_id)
+    payload_match = re.fullmatch(r"payload-([a-f0-9]{64})", file_id)
+    digest = payload_match.group(1) if payload_match else None
+    filename = digest + ".zip" if digest else stored_file_names(sha256).get(file_id)
     if filename is None:
         abort(404)
     if request.form.get("confirmed") != "yes":
@@ -823,9 +854,33 @@ def delete_stored_file(sha256, file_id):
             if sample is None:
                 abort(404)
             directory = malware_info / sha256
-            projector = {"dynamic": project_cape, "emulation": project_emulation}.get(file_id)
-            before_delete = (lambda: retain_projection(directory, filename, projector)) if projector else None
-            size = unlink_file(malware_info, sha256, filename, before_delete)
+            if digest:
+                entry = _verified_payload_entry(sample, directory, digest)
+                if entry is None:
+                    abort(404)
+                size = unlink_payload(malware_info, sha256, digest)
+                entry.update(kind="payload", status="deleted", reason="Deleted by user",
+                             deleted_at=datetime.now(timezone.utc).isoformat(),
+                             deleted_zip_size=size)
+                try:
+                    # Unique private temporary file, not a predictable .tmp path.
+                    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                            dir=directory, prefix=".metadata-", delete=False) as stream:
+                        temporary = Path(stream.name)
+                        try:
+                            json.dump(sample, stream, indent=2, ensure_ascii=False)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                            os.replace(temporary, directory / "metadata.json")
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                except OSError as error:
+                    print(f"[DELETE PAYLOAD METADATA] {error}", file=sys.stderr)
+                    abort(500, description="Payload ZIP was deleted, but its metadata update failed.")
+            else:
+                projector = {"dynamic": project_cape, "emulation": project_emulation}.get(file_id)
+                before_delete = (lambda: retain_projection(directory, filename, projector)) if projector else None
+                size = unlink_file(malware_info, sha256, filename, before_delete)
     except (FileNotFoundError, PermissionError, NotADirectoryError):
         abort(404)
     except OSError as error:
@@ -859,6 +914,22 @@ def _open_payload_zip(sha256, digest):
             os.close(fd)
 
 
+def _verified_payload_entry(sample, directory, digest):
+    """Accept only a verified payload, including legacy manifests."""
+    manifest = sample.get('artifact_archives') or {}
+    entry = manifest.get(digest) if isinstance(manifest, dict) else None
+    if not isinstance(entry, dict) or entry.get('status') != 'verified':
+        return None
+    if entry.get('kind') == 'payload':
+        return entry
+    if entry.get('kind') is None:
+        projection = read_projection(directory, 'cape.json', project_cape, [])
+        if any(item.get('kind') == 'Payload' and item.get('sha256') == digest
+               for item in projection.get('artifacts', [])):
+            return entry
+    return None
+
+
 @app.route("/sample/<sha256>/artifact/<digest>", methods=["POST"])
 def download_artifact(sha256, digest):
     if (os.geteuid() == 0 or request.host != "127.0.0.1:8080"
@@ -871,19 +942,8 @@ def download_artifact(sha256, digest):
         sample = get_sample(sha256)
         if not sample:
             abort(404)
-        manifest = sample.get('artifact_archives') or {}
-        entry = manifest.get(digest) if isinstance(manifest, dict) else None
-        if not isinstance(entry, dict) or entry.get('status') != 'verified':
+        if _verified_payload_entry(sample, malware_info / sha256, digest) is None:
             abort(404)
-        # New manifests explicitly identify verified payloads. For earlier
-        # archives, confirm that CAPE listed that digest as a payload.
-        if entry.get('kind') != 'payload':
-            if entry.get('kind') is not None:
-                abort(404)
-            projection = read_projection(malware_info / sha256, 'cape.json', project_cape, [])
-            if not any(item.get('kind') == 'Payload' and item.get('sha256') == digest
-                       for item in projection.get('artifacts', [])):
-                abort(404)
         try:
             stream, size = _open_payload_zip(sha256, digest)
         except OSError:
@@ -989,7 +1049,7 @@ def submit_sample():
             # All validation is serialized in the worker, so cancellation/cleanup
             # cannot race with a second container launched by a request thread.
             job = analysis_queue.enqueue(sample_path, filename, mode)
-            return redirect(url_for("index", job=job), code=303)
+            return redirect(url_for("index", message="Sample submitted."), code=303)
 
     except InvalidPEError as error:
         return redirect(url_for("index", message=str(error)), code=303)
