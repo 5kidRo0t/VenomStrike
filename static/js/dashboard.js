@@ -231,7 +231,7 @@ const analysisFilename = document.getElementById("analysis-progress-filename");
 const analysisMode = document.getElementById("analysis-progress-mode");
 const analysisWaiting = document.getElementById("analysis-progress-waiting");
 const modeLabels = {
-    static: "Static only", speakeasy: "Static + Speakeasy",
+    static: "Static only", speakeasy: "Static + Native Emulation", emulation: "Static + Native Emulation",
     cape: "Static + CAPE", full: "Full analysis"
 };
 const initialRevision = analysisCard.dataset.revision;

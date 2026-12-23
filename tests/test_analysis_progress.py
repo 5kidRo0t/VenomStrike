@@ -17,7 +17,7 @@ from modules.queue_manager import AnalysisQueue
 
 class ProgressTests(unittest.TestCase):
     def test_modes_report_monotonic_actual_stages(self):
-        for mode in ("static", "speakeasy", "cape", "full"):
+        for mode in ("static", "speakeasy", "emulation", "cape", "full"):
             updates = []
             with progress_scope(mode, lambda percent, stage: updates.append((percent, stage))):
                 for key, _, _ in stage_plan(mode):
@@ -27,8 +27,8 @@ class ProgressTests(unittest.TestCase):
             self.assertEqual(values, sorted(values))
             self.assertEqual(values[0], 0)
             self.assertEqual(values[-1], 99)
-            self.assertEqual("Speakeasy emulation" in [label for _, label in updates],
-                             mode in ("speakeasy", "full"))
+            self.assertEqual("Native PE emulation (when applicable)" in [label for _, label in updates],
+                             mode in ("speakeasy", "emulation", "full"))
             self.assertEqual(any(key == "cape_wait" for key, _, _ in stage_plan(mode)), mode in ("cape", "full"))
         report_stage("yara")  # outside the worker is intentionally a no-op
 

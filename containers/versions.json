@@ -5,5 +5,11 @@
   "PLATFORMDIRS_SPEC": "platformdirs>=4,<5",
   "YARA_PYTHON_SPEC": "yara-python>=4,<5",
   "PYZIPPER_SPEC": "pyzipper>=0.3.6,<1",
-  "SPEAKEASY_SPEC": "speakeasy-emulator>=2.0.0b1,<3"
+  "SPEAKEASY_SPEC": "speakeasy-emulator>=2.0.0b1,<3",
+  "CAPA_SPEC": "flare-capa==10.0.0",
+  "DIE_SPEC": "die-python==0.5.0",
+  "DNFILE_SPEC": "dnfile==0.18.0",
+  "LIGHTGBM_SPEC": "lightgbm==4.7.0",
+  "SIGNIFY_SPEC": "signify==0.7.1",
+  "DNCIL_SPEC": "dncil==1.0.2"
 }

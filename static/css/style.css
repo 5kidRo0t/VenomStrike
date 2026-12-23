@@ -419,3 +419,14 @@ dialog h2 {
 .analysis-progress-stage{color:var(--cyan);font-weight:700;overflow-wrap:anywhere}
 @media(max-width:480px){.analysis-progress-card{gap:12px;padding:12px}.analysis-progress-ring{width:80px;height:80px}.analysis-progress-ring strong{font-size:19px}}
 @media(prefers-reduced-motion:reduce){.progress-fill{transition:none}}
+
+/* Compact, neutral static capability evidence; not a malware verdict. */
+.capa-panel .capa-group-list { display:flex; flex-wrap:wrap; gap:.45rem; margin:.8rem 0; }
+.capa-panel .capa-group { border:1px solid currentColor; border-radius:.45rem; padding:.22rem .5rem; font-size:.78rem; opacity:.85; }
+.capa-panel .capa-group strong { margin-left:.3rem; }
+.capa-panel .capa-table td { vertical-align:top; }
+.capa-panel .capa-text, .capa-panel .capa-diagnostic { overflow-wrap:anywhere; }
+.capa-panel .capa-location { display:block; font-size:.75rem; white-space:nowrap; }
+.capa-panel .capa-taxonomy { margin-top:.3rem; font-size:.73rem; overflow-wrap:anywhere; }
+.capa-panel .subsection form { margin-top:.5rem; }
+

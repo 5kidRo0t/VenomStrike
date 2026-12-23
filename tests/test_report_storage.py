@@ -100,6 +100,108 @@ class ReportStorageTests(unittest.TestCase):
             self.assertEqual(self.get().status_code, 200)
         self.assertEqual(self.delete("binwalk").status_code, 404)
 
+    def test_capa_large_report_download_and_delete_retains_capabilities(self):
+        from modules.analyzers import capa
+        from tests.test_capa import fixture
+        report = fixture(self.sha256, '<script>synthetic capa</script>')
+        report['padding'] = 'x' * LARGE_FILE_BYTES
+        raw = json.dumps(report).encode()
+        self.metadata['capa_summary'] = capa.parse_report(raw,self.sha256)
+        self.metadata['capa_status'] = 'completed'
+        self.meta.write_text(json.dumps(self.metadata))
+        before = self.meta.read_bytes()
+        (self.folder/'capa.json').write_bytes(raw)
+        page = self.get()
+        self.assertEqual(page.status_code,200)
+        self.assertIn(b'Over 5 MB',page.data)
+        self.assertIn(b'aria-label="Delete capa.json"',page.data)
+        self.assertIn(b'&lt;script&gt;synthetic capa&lt;/script&gt;',page.data)
+        self.assertNotIn(b'<script>synthetic capa</script>',page.data)
+        self.assertIn(b'T1083',page.data)
+        self.assertIn(b'7.5/10',page.data.replace(b'<small>',b'').replace(b'</small>',b''))
+        url = self.url + '/report/capa/download'
+        response = self.client.post(url,base_url=self.base,data={'csrf_token':venomstrike.csrf_token})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.data,raw)
+        self.assertIn('attachment',response.headers['Content-Disposition'])
+        response.close()
+        self.assertEqual(self.client.post(url,base_url=self.base,data={'csrf_token':'bad'}).status_code,403)
+        self.assertEqual(self.delete('capa').status_code,303)
+        self.assertEqual(self.meta.read_bytes(),before)
+        self.assertFalse((self.folder/'capa.json').exists())
+        after=self.get()
+        self.assertIn(b'&lt;script&gt;synthetic capa&lt;/script&gt;',after.data)
+        self.assertIn(b'T1083',after.data)
+        self.assertIn(b'compact capability summary retained',after.data)
+        self.assertNotIn(b'aria-label="Delete capa.json"',after.data)
+        self.assertEqual(self.client.post(url,base_url=self.base,data={'csrf_token':venomstrike.csrf_token}).status_code,404)
+        (self.folder/'capa.json').symlink_to(self.meta)
+        self.assertEqual(self.client.post(url,base_url=self.base,data={'csrf_token':venomstrike.csrf_token}).status_code,404)
+        self.assertEqual(self.get('/report/capa').status_code,404)
+        self.assertEqual(self.delete('capa').status_code,404)
+
+    def test_model_score_visible_but_raw_internal_reports_hidden_and_retained(self):
+        from modules.analyzers import intelligence as intel
+        from tests.test_intelligence import report
+        self.metadata['pe'] = {'clr':'il_only','architecture':'x86'}
+        raw = {}
+        for key in intel.LABELS:
+            raw[key] = report(key,self.sha256,'Dot_Net')
+            self.metadata[key+'_status'] = 'completed'
+            self.metadata[key+'_summary'] = intel.parse_report(raw[key],key,self.sha256,
+                'Dot_Net' if key == 'ember' else None)
+            (self.folder/(key+'.json')).write_bytes(raw[key])
+        self.meta.write_text(json.dumps(self.metadata))
+        before=self.meta.read_bytes()
+        page=self.get()
+        self.assertEqual(page.status_code,200)
+        for label in (b'Compiler',b'Example',b'CLR metadata',b'dnfile',b'0.9900',b'Model provenance'):
+            self.assertIn(label,page.data)
+        for label in (b'PE intelligence',b'LIEF',b'osslsigncode',b'aria-label="Delete die.json"'):
+            self.assertNotIn(label,page.data)
+        for key in intel.LABELS:
+            url=self.url+'/report/'+key+'/download'
+            self.assertEqual(self.get('/report/'+key).status_code,404)
+            self.assertEqual(self.client.post(url,base_url=self.base,data={'csrf_token':venomstrike.csrf_token}).status_code,404)
+            self.assertEqual(self.delete(key).status_code,404)
+            self.assertEqual((self.folder/(key+'.json')).read_bytes(),raw[key])
+            self.assertEqual(self.meta.read_bytes(),before)
+
+    def test_managed_static_reports_and_summary_retention(self):
+        from modules.analyzers import managed_static as managed
+        from tests.test_managed_static import cil_report
+        self.metadata['pe']={'clr':'il_only','architecture':'x86'}
+        self.metadata['dotnet_status']='completed'
+        self.metadata['dotnet_summary']={'sha256':self.sha256,'schema':1,'table_counts':{'Assembly':2}}
+        record=json.loads(cil_report(self.sha256,malformed=True))
+        record['padding']='x'*LARGE_FILE_BYTES
+        raw=json.dumps(record).encode()
+        self.metadata['cil_status']='partial'
+        self.metadata['cil_summary']=managed.parse_cil(raw,self.sha256)
+        self.metadata['ilspy_status']='completed'
+        code=b'// <script>synthetic</script>\nclass C {}'
+        self.metadata['ilspy_summary']=managed.parse_ilspy(code,self.sha256)
+        (self.folder/'cil.json').write_bytes(raw)
+        (self.folder/'ilspy.txt').write_bytes(code)
+        self.meta.write_text(json.dumps(self.metadata))
+        before=self.meta.read_bytes()
+        page=self.get()
+        for label in (b'Managed static analysis',b'CIL instructions decoded',b'C# decompilation',b'Assembly table contains 2 rows',b'Over 5 MB'):
+            self.assertIn(label,page.data)
+        self.assertNotIn(b'Managed emulation',page.data)
+        source=self.get('/report/ilspy')
+        self.assertIn(b'&lt;script&gt;synthetic&lt;/script&gt;',source.data)
+        for key,name,expected in (('cil','cil.json',raw),('ilspy','ilspy.txt',code)):
+            response=self.client.post(self.url+'/report/'+key+'/download',base_url=self.base,
+                data={'csrf_token':venomstrike.csrf_token})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.data,expected)
+            response.close()
+            self.assertEqual(self.delete(key).status_code,303)
+            self.assertEqual(self.meta.read_bytes(),before)
+            self.assertFalse((self.folder/name).exists())
+        self.assertIn(b'CIL instructions decoded',self.get().data)
+
     def test_zip_removal_keeps_report_and_hashes(self):
         report = self.folder / "binwalk.txt"
         report.write_text("harmless")

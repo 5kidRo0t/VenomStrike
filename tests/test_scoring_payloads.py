@@ -54,11 +54,11 @@ class LocalScoringTests(unittest.TestCase):
         self.assertEqual(risk['score'],0.5)
         self.assertEqual(risk['verdict'],'unknown')
 
-    def test_valid_cape_zero_is_preferred(self):
+    def test_valid_cape_zero_cannot_override_local_detection(self):
         sample = {'cape_status':'reported','cape_summary':{'detections':{'malscore':0,'malstatus':'clean'}},
                   'clamav':{'status':'detected'}}
         risk = assessment(sample)
-        self.assertEqual((risk['source'],risk['score']),('CAPE',0.0))
+        self.assertEqual((risk['source'],risk['score']),('VenomStrike',8.0))
         self.assertEqual(risk['verdict'],'malicious')
 
     def test_invalid_missing_or_stale_cape_uses_local(self):
@@ -77,7 +77,7 @@ class LocalScoringTests(unittest.TestCase):
         _, summary = parse_report(json.dumps(report).encode())
         risk = assessment({'speakeasy_status':'reported','speakeasy_summary':summary})
         self.assertEqual(risk['score'],2.5)
-        self.assertEqual(risk['verdict'],'suspicious')
+        self.assertEqual(risk['verdict'],'unknown')
         split = {'runs':[{'events':[{'event':'api','api_name':name}]} for name in
                          ['VirtualAllocEx','WriteProcessMemory','CreateRemoteThread']]}
         self.assertEqual(emulation_scoring_summary(split)['signals'],[])
@@ -215,14 +215,15 @@ class WebIntegrationTests(unittest.TestCase):
         other_url = self.url+'/artifact/'+self.dropped['sha256']
         self.assertEqual(self.client.post(other_url,base_url=self.base,data={'csrf_token':venomstrike.csrf_token}).status_code,404)
 
-    def test_preferred_cape_score_in_ui(self):
+    def test_raw_cape_score_in_ui_not_preferred(self):
         self.sample['cape_summary']['detections'] = {'malscore':6.2,'malstatus':'suspicious'}
         self.save()
         page = self.client.get(self.url,base_url=self.base)
         self.assertEqual(page.status_code,200)
         self.assertIn(b'6.2',page.data)
-        self.assertNotIn(b'Risk score details',page.data)
-        self.assertEqual(sample_repository.get_dashboard_samples()[0]['score'],6.2)
+        self.assertIn(b'Risk score details',page.data)
+        self.assertIn(b'CAPE raw score',page.data)
+        self.assertEqual(sample_repository.get_dashboard_samples()[0]['score'],0.0)
 
 
 if __name__ == '__main__':

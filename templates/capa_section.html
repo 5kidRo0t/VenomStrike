@@ -1,0 +1,47 @@
+{# SPDX-License-Identifier: GPL-3.0-or-later #}
+{% set capa_summary = view.capa %}
+{% set capa_status = result.get('capa_status','not run') %}
+<section class="detail-panel panel capa-panel">
+  <div class="detail-heading"><h2>Static capabilities · capa</h2><span class="inline-status {{ 'good' if capa_status == 'completed' else '' }}">{{ capa_status|replace('_',' ') }}</span></div>
+  <p class="muted small">Code-level capabilities inferred from static rules, not behavior observed during execution or proof of maliciousness.</p>
+  {% if result.get('capa_error') %}<p class="notice capa-diagnostic">{{ result.capa_error }}</p>{% endif %}
+  {% if capa_summary and capa_summary.get('schema') == 1 %}
+    {% if capa_status not in ['completed','partial'] %}<p class="notice">Showing the previous validated capa report. The latest attempt did not complete.</p>{% endif %}
+    <div class="data-grid">
+      <div><span>Matched capabilities</span><strong>{{ capa_summary.count }}</strong></div>
+      <div><span>ATT&amp;CK techniques</span><strong>{{ capa_summary.attack_count }}</strong></div>
+      <div><span>MBC behaviors</span><strong>{{ capa_summary.mbc_count }}</strong></div>
+    </div>
+    <p class="muted small">capa {{ capa_summary.version }} · {{ capa_summary.extractor or 'Unknown extractor' }} · {{ capa_summary.format }}{% if capa_summary.architecture %} · {{ capa_summary.architecture }}{% endif %}</p>
+    {% if capa_summary.limitations %}<div class="emulation-note"><strong>Analysis limitations</strong>{% for warning in capa_summary.limitations %}<p>{{ warning }}</p>{% endfor %}{% if capa_summary.limitation_count > capa_summary.limitations|length %}<small>Additional limitations are in the full report.</small>{% endif %}<small>Static results may be incomplete, especially for packed or obfuscated files.</small></div>{% endif %}
+    {% if capa_summary.capabilities %}
+      <div class="capa-group-list" aria-label="Capability categories">
+        {% for group in capa_summary.groups %}<span class="capa-group">{{ group.name|replace('-',' ') }} <strong>{{ group.count }}</strong></span>{% endfor %}
+        {% if capa_summary.group_count > capa_summary.groups|length %}<span class="muted small">+{{ capa_summary.group_count - capa_summary.groups|length }} categories</span>{% endif %}
+      </div>
+      {% macro capabilities(rows) -%}
+        {% for item in rows %}<tr><td><strong>{{ item.name }}</strong><div class="muted small capa-text">{{ item.namespace or 'Uncategorized' }}{% if item.scope %} · {{ item.scope }}{% endif %}</div>{% if item.attack or item.mbc %}<div class="capa-taxonomy">{{ (item.attack + item.mbc)|join(' · ') }}</div>{% endif %}</td><td>{{ item.matches }}</td><td>{% for loc in item.locations %}<code class="capa-location">{{ loc }}</code>{% else %}<span class="muted small">—</span>{% endfor %}</td></tr>{% endfor %}
+      {%- endmacro %}
+      <div class="table-wrap"><table class="detail-table capa-table"><thead><tr><th>Capability</th><th>Matches</th><th>Example locations</th></tr></thead><tbody>{{ capabilities(capa_summary.capabilities[:8]) }}</tbody></table></div>
+      {% if capa_summary.capabilities|length > 8 %}<details class="detail-expand"><summary>Show {{ capa_summary.capabilities|length - 8 }} more capabilities</summary><div class="table-wrap"><table class="detail-table capa-table"><thead><tr><th>Capability</th><th>Matches</th><th>Example locations</th></tr></thead><tbody>{{ capabilities(capa_summary.capabilities[8:]) }}</tbody></table></div></details>{% endif %}
+      {% if capa_summary.count > capa_summary.capabilities|length %}<p class="muted small">Compact view retains {{ capa_summary.capabilities|length }} of {{ capa_summary.count }} capabilities (mapped rules first). Additional details are available in the full report while stored.</p>{% endif %}
+    {% else %}<p class="muted">No non-library capability rules matched. This does not establish that the sample is safe.</p>{% endif %}
+    {% macro mappings(title, entries, total) -%}
+      {% if entries %}<details class="detail-expand"><summary>{{ title }} <span>{{ total }}</span></summary>{% for entry in entries %}<div class="api-row capa-text"><code>{{ entry.id }}</code><span>{{ entry.label }}</span></div>{% endfor %}{% if total > entries|length %}<p class="muted small">Showing {{ entries|length }} of {{ total }} mappings.</p>{% endif %}</details>{% endif %}
+    {%- endmacro %}
+    {{ mappings('MITRE ATT&CK', capa_summary.attack, capa_summary.attack_count) }}
+    {{ mappings('Malware Behavior Catalog (MBC)', capa_summary.mbc, capa_summary.mbc_count) }}
+    <details class="detail-expand"><summary>Ruleset provenance</summary><code class="artifact-hash">{{ capa_summary.rules_revision }}</code></details>
+  {% elif capa_status == 'not run' %}<p class="muted">No capa analysis has been recorded for this sample. Submit the sample again to run capa.</p>
+  {% else %}<p class="muted">No validated capa result is available.</p>{% endif %}
+  <div class="subsection">
+    {% if stored_files.get('capa') %}
+      {{ stored_report('capa','Full capa report') }}
+      <form method="post" action="{{ url_for('download_capa_report',sha256=result.sha256) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="secondary small-button">Download JSON</button>
+      </form>
+      <p class="muted small">The compact capability summary is retained if you delete the full report.</p>
+    {% elif capa_summary %}<p class="muted small">Full capa report unavailable · compact capability summary retained.</p>{% endif %}
+  </div>
+</section>

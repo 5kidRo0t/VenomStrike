@@ -1,0 +1,52 @@
+<section class="detail-panel panel">
+  <div class="detail-heading"><h2>Managed emulation · .NET</h2><span class="inline-status">{{ ('unsupported' if result.get('speakeasy_status') == 'unsupported' else 'not_requested' )|replace('_',' ')|upper if not result.get('managed_emulation_status') else result.get('managed_emulation_status')|replace('_',' ')|upper }}</span></div>
+  {% if result.get('managed_emulation_status','not_requested') == 'not_requested' %}
+    <p class="muted small">Select Static + Emulation or Full analysis to run managed emulation.</p>
+  {% else %}
+    <p class="muted small">CIL entry-point execution in separate isolated interpreters. Simulated calls do not establish host activity or successful behavior on Windows.</p>
+    {% for key,label in (('dotscope','Dotscope'),('dotnetutils','DotNetUtils')) %}
+      {% set status=result.get(key ~ '_status','not run') %}
+      {% set summary=result.get(key ~ '_summary') or {} %}
+      <div class="detail-expand">
+        <div class="detail-heading"><h3>{{ label }}</h3><span class="inline-status {{ 'good' if status == 'reported' else '' }}">{{ 'completed' if status == 'reported' else status }}</span></div>
+        {% if result.get(key ~ '_error') %}
+          {% if summary.get('metadata_validation') or summary.get('unsupported_api') %}
+            <details class="detail-expand"><summary>Engine diagnostic</summary><p class="notice">{{ result[key ~ '_error'] }}</p></details>
+          {% else %}<p class="notice">{{ result[key ~ '_error'] }}</p>{% endif %}
+        {% endif %}
+        {% if summary.get('schema') == 1 and summary.get('sha256') == result.sha256 %}
+          {% if key == 'dotscope' and summary.get('metadata_validation') == 'assembly_table_row_count' %}
+            <p class="notice">Invalid CLR metadata: Dotscope reports {{ summary.assembly_rows }} Assembly table rows (maximum 1). No CIL execution was attempted.</p>
+            {% set metadata=result.get('dotnet_summary') or {} %}
+            {% if result.get('dotnet_status') == 'completed' and metadata.get('sha256') == result.sha256 and metadata.get('table_counts',{}).get('Assembly') is number %}
+              <p class="muted small">dnfile reports {{ metadata.table_counts.Assembly }} rows in the same table. {{ 'Both parsers agree.' if metadata.table_counts.Assembly == summary.assembly_rows else 'Parser results differ.' }}</p>
+            {% endif %}
+          {% endif %}
+          {% if key == 'dotnetutils' and summary.get('unsupported_api') %}
+            <p class="muted small">Unsupported API: <code>{{ summary.unsupported_api }}</code></p>
+          {% endif %}
+          {% if key == 'dotnetutils' and summary.get('simulated_ui_calls') %}
+            <p class="muted small">UI initialization modeled without a real windowing subsystem:</p>
+            {% for name,count in summary.simulated_ui_calls.items() %}
+              <div class="api-row"><code>{{ name }}</code><span>{{ count }}</span></div>
+            {% endfor %}
+          {% endif %}
+          <div class="data-grid">
+            <div><span>CIL instructions</span><strong>{{ '{:,}'.format(summary.instructions) }}</strong></div>
+            <div><span>{{ 'Method calls' if key == 'dotscope' else 'Call instructions' }}</span><strong>{{ '{:,}'.format(summary.method_calls) }}</strong></div>
+            {% if key == 'dotscope' %}<div><span>Simulated file operations</span><strong>{{ summary.file_operations }}</strong></div><div><span>Assembly loads</span><strong>{{ summary.assembly_loads }}</strong></div>{% endif %}
+          </div>
+          {% set counts=summary.get('hooks') if key == 'dotscope' else summary.get('calls') %}
+          {% if counts %}
+            <details class="detail-expand"><summary>{{ 'Observed stub calls' if key == 'dotscope' else 'Observed call targets' }}</summary>
+              <div class="table-wrap"><table class="detail-table"><thead><tr><th>Method / stub</th><th>Count</th></tr></thead><tbody>
+              {% for name,count in counts.items() %}<tr><td><code>{{ name }}</code></td><td>{{ count }}</td></tr>{% endfor %}
+              </tbody></table></div>
+            </details>
+          {% endif %}
+          {% if summary.entry_token is number %}<p class="muted small">Entry point <code>0x{{ '%08X'|format(summary.entry_token) }}</code> · {{ label }} {{ summary.version }}</p>{% endif %}
+        {% endif %}
+      </div>
+    {% endfor %}
+  {% endif %}
+</section>

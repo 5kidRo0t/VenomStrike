@@ -44,6 +44,7 @@ from modules.sample_repository import get_dashboard_samples, get_statistics, get
 from modules.cape_manager import (cape_session, CapeManagerError, session, check_cape_availability)
 from modules.queue_manager import AnalysisQueue, ShutdownConflict
 from modules.analysis_progress import report_stage, dashboard_progress
+from modules.analyzer_registry import STRUCTURED_REPORTS, STRUCTURED_STATUS_KEYS, run_structured
 from modules.shutdown_gate import ShutdownGate, ShutdownRequestHandler
 from modules.archive_manager import archive_sample, verify_archive
 from modules.clamav_scanner import scan_clamav
@@ -56,7 +57,10 @@ from modules.cancellation import checkpoint, AnalysisCancelled
 from modules.container_manager import recover_containers, ContainerCleanupError, UnsupportedEmulationError
 from modules.engine_state import active_images, prepare_metadata
 from modules.sample_view import build_view, read_projection, project_cape, project_emulation, retain_projection
-from modules.report_storage import inventory, unlink_file, unlink_payload, LARGE_FILE_BYTES
+from modules.sample_repository import collect_text_scoring
+from modules.risk_sources import cape_execution, text_evidence, CAPE_SCHEMA, TEXT_SCHEMA, TEXT_LIMIT
+from modules.scoring_engine import EMULATION_SCHEMA_VERSION, emulation_scoring_summary
+from modules.report_storage import inventory, unlink_file, unlink_payload, LARGE_FILE_BYTES, open_report_file
 from modules.artifact_manager import preserve_artifacts
 from modules.cape_parser import load_report
 storage_lock = RLock()
@@ -167,6 +171,10 @@ REPORTS = {
 
 REPORT_FILES = {
     **REPORTS,
+    **STRUCTURED_REPORTS,
+    # Historical reports remain readable/deletable, but are never generated again.
+    "dotscope": "dotscope.json",
+    "dotnetutils": "dotnetutils.json",
     "yara": "yara.txt",
     "dynamic": "cape.json",
     "dynamic_summary": "cape_summary.json",
@@ -438,7 +446,7 @@ def analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at=
         with storage_lock:
             data = get_sample(digest)
             if data:
-                for key in ('static_status','cape_status','speakeasy_status'):
+                for key in ('static_status','cape_status','speakeasy_status','emulation_status',*(f'{key}_status' for key in STRUCTURED_STATUS_KEYS)):
                     if data.get(key) in ('pending','running','submitted','failed'):
                         data[key] = 'cancelled'
                 if data.get('cape_cleanup_status') == 'pending':
@@ -487,6 +495,7 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
         metadata["pe"] = pe_info
         prepare_metadata(metadata, engines)
         metadata.setdefault("speakeasy_status", "not_requested")
+        metadata.setdefault("capa_status", "pending")
         if metadata.get("cape_status") == "reported" and not (output_dir / "cape.json").is_file():
             metadata["cape_status"] = "pending"
             metadata.pop("cape_summary", None)
@@ -516,6 +525,8 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
                 matches, status = scan_with_yara_binary(yara_rules_folder, sample)
                 save_yara_report(output_dir, matches, status)
             metadata["hextopsy"] = results
+            # Invalidate text projections when the underlying tool was rerun.
+            metadata.pop("text_scoring", None)
             metadata["yara_status"] = status
             metadata["yara_matches"] = matches or []
             if engines:
@@ -533,37 +544,65 @@ def _analyze_sample(sample_path, use_cape=False, use_speakeasy=False, created_at
             write_json_report(metadata_path, metadata)
             raise
 
-    if metadata["clamav"]["status"] not in ("detected", "undetected"):
+    metadata["text_scoring"] = collect_text_scoring(metadata, output_dir)
+    write_json_report(metadata_path, metadata)
+
+    # Structured analyzers are an independent static stage in every mode.
+    try:
+        structured_complete = run_structured(sample, output_dir, metadata, engines,
+                                             lambda: write_json_report(metadata_path, metadata))
+    except AnalysisCancelled:
+        metadata["static_status"] = "cancelled"
+        write_json_report(metadata_path, metadata)
+        raise
+    except ContainerCleanupError:
+        metadata["static_status"] = "failed"
+        write_json_report(metadata_path, metadata)
+        raise
+    if not structured_complete or metadata["clamav"]["status"] not in ("detected", "undetected"):
         metadata["static_status"] = "partial"
         write_json_report(metadata_path, metadata)
 
     checkpoint()
     if use_speakeasy:
         report_stage("speakeasy")
-        metadata["speakeasy_status"] = "running"
-        if engines:
-            metadata["analysis_engines"].pop("speakeasy", None)
-        metadata.pop("speakeasy_error", None)
-        metadata.pop("speakeasy_summary", None)
-        write_json_report(metadata_path, metadata)
-        try:
-            check_compatibility(pe_info)
-            summary = scan_speakeasy(sample, output_dir, write_json_report)
+        metadata["emulation_status"] = "running"
+        clr=pe_info.get("clr")
+        # Native-only goes to Speakeasy; mixed CLR may exercise the native
+        # component as well. Ambiguous CLR is not assumed to be native.
+        if clr in ("none","mixed_or_native"):
+            metadata["speakeasy_status"] = "running"
             if engines:
-                metadata["analysis_engines"]["speakeasy"] = engines["speakeasy"]
-            metadata["speakeasy_summary"] = summary
-            metadata["speakeasy_status"] = summary["execution_status"]
-            if summary["execution_reason"]:
-                metadata["speakeasy_error"] = summary["execution_reason"]
-        except (AnalysisCancelled, ContainerCleanupError):
-            raise
-        except UnsupportedEmulationError as error:
-            metadata["speakeasy_status"] = "unsupported"
-            metadata["speakeasy_error"] = str(error)
-        except Exception as error:
-            metadata["speakeasy_status"] = "failed"
-            metadata["speakeasy_error"] = str(error)
-        write_json_report(metadata_path, metadata)
+                metadata["analysis_engines"].pop("speakeasy", None)
+            metadata.pop("speakeasy_error", None)
+            metadata.pop("speakeasy_summary", None)
+            write_json_report(metadata_path, metadata)
+            try:
+                check_compatibility(pe_info)
+                summary = scan_speakeasy(sample, output_dir, write_json_report)
+                if engines:
+                    metadata["analysis_engines"]["speakeasy"] = engines["speakeasy"]
+                metadata["speakeasy_summary"] = summary
+                metadata["speakeasy_status"] = summary["execution_status"]
+                if summary["execution_reason"]:
+                    metadata["speakeasy_error"] = summary["execution_reason"]
+            except (AnalysisCancelled, ContainerCleanupError):
+                raise
+            except UnsupportedEmulationError as error:
+                metadata["speakeasy_status"] = "unsupported"
+                metadata["speakeasy_error"] = str(error)
+            except Exception as error:
+                metadata["speakeasy_status"] = "failed"
+                metadata["speakeasy_error"] = str(error)
+            write_json_report(metadata_path,metadata)
+        else:
+            metadata["speakeasy_status"]="not_applicable" if clr=="il_only" else "unsupported"
+            metadata.pop("speakeasy_summary",None)
+            metadata.pop("speakeasy_error",None)
+            if clr!="il_only":
+                metadata["speakeasy_error"]="CLR format could not be established; native execution was not attempted."
+        metadata["emulation_status"] = metadata["speakeasy_status"]
+        write_json_report(metadata_path,metadata)
 
     checkpoint()
     if not use_cape or (metadata.get("cape_status") == "reported" and metadata.get("cape_cleanup_status") == "completed"):
@@ -657,7 +696,9 @@ def index():
 
     query = request.args.get("q", "").strip()[:256]
     verdict = request.args.get("verdict", "all")
-    if verdict not in ("all", "malicious", "suspicious", "clean", "unknown"):
+    if verdict == "clean":
+        verdict = "unknown"
+    if verdict not in ("all", "malicious", "suspicious", "unknown"):
         verdict = "all"
     if query:
         needle = query.casefold()
@@ -803,13 +844,10 @@ def view_report(sha256, report_id):
         abort(404)
     if report_id in ("emulation", "emulation_summary") and sample.get("speakeasy_status") not in (None, "reported", "partial"):
         abort(404)
-    path = malware_info / sha256 / filename
-    if path.is_symlink() or not path.is_file():
-        abort(404)
     chunk = 128 * 1024
     try:
-        with path.open('rb') as stream:
-            size = os.fstat(stream.fileno()).st_size
+        stream, size = open_report_file(malware_info, sha256, filename)
+        with stream:
             pages = max(1, (size + chunk - 1) // chunk)
             page = min(pages, max(1, request.args.get('page', 1, type=int)))
             stream.seek((page - 1) * chunk)
@@ -824,6 +862,39 @@ def view_report(sha256, report_id):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     return response
 
+
+
+@app.route("/sample/<sha256>/report/capa/download", methods=["POST"])
+def download_capa_report(sha256):
+    return download_structured_report(sha256,'capa')
+
+
+@app.route("/sample/<sha256>/report/<report_id>/download", methods=["POST"])
+def download_structured_report(sha256, report_id):
+    if report_id not in {*STRUCTURED_REPORTS, "dotscope", "dotnetutils"}:
+        abort(404)
+    if (os.geteuid() == 0 or request.host != "127.0.0.1:8080"
+            or request.remote_addr != "127.0.0.1"
+            or not secrets.compare_digest(request.form.get("csrf_token", "").encode("utf-8"), csrf_token.encode("ascii"))):
+        abort(403)
+    with storage_lock:
+        if get_sample(sha256) is None:
+            abort(404)
+        try:
+            stream, size = open_report_file(malware_info, sha256, REPORT_FILES[report_id])
+        except OSError:
+            abort(404)
+        try:
+            response = send_file(stream, as_attachment=True, download_name=REPORT_FILES[report_id],
+                                 mimetype="text/plain" if report_id == "ilspy" else "application/json", conditional=False, etag=False, max_age=0)
+            response.content_length = size
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["Cache-Control"] = "no-store"
+            response.call_on_close(stream.close)
+            return response
+        except BaseException:
+            stream.close()
+            raise
 
 
 @app.route("/sample/<sha256>/stored-file/<file_id>/delete", methods=["POST"])
@@ -879,7 +950,22 @@ def delete_stored_file(sha256, file_id):
                     abort(500, description="Payload ZIP was deleted, but its metadata update failed.")
             else:
                 projector = {"dynamic": project_cape, "emulation": project_emulation}.get(file_id)
-                before_delete = (lambda: retain_projection(directory, filename, projector)) if projector else None
+                def preserve_compact_evidence():
+                    if projector:
+                        retain_projection(directory, filename, projector)
+                    # Preserve migrated risk evidence independently of older UI caches.
+                    if file_id == "dynamic":
+                        retain_projection(directory, filename, cape_execution, cache_suffix='.risk.json',
+                                          projection_version=CAPE_SCHEMA, max_bytes=64*1024*1024)
+                    elif file_id == "emulation":
+                        retain_projection(directory, filename,
+                            lambda report: {**emulation_scoring_summary(report), 'sha256':report.get('sha256')},
+                            cache_suffix='.risk.json',projection_version=EMULATION_SCHEMA_VERSION,max_bytes=64*1024*1024)
+                    elif file_id in ('floss','strings'):
+                        retain_projection(directory, filename,
+                            lambda raw: {**text_evidence(raw),'sha256':sha256},cache_suffix='.risk.json',
+                            projection_version=TEXT_SCHEMA,text_input=True,max_bytes=TEXT_LIMIT)
+                before_delete = preserve_compact_evidence if projector or file_id in ('floss','strings') else None
                 size = unlink_file(malware_info, sha256, filename, before_delete)
     except (FileNotFoundError, PermissionError, NotADirectoryError):
         abort(404)
@@ -1007,9 +1093,9 @@ def submit_sample():
     if os.geteuid() == 0 or request.host != "127.0.0.1:8080" or not secrets.compare_digest(request.form.get("csrf_token", ""), csrf_token):
         return "Forbidden", 403
     mode = request.form.get("mode", "static")
-    if mode not in ("static", "cape", "speakeasy", "full"):
+    if mode not in ("static", "cape", "speakeasy", "emulation", "full"):
         return redirect(url_for("index", message="Invalid analysis mode"), code=303)
-    if mode in ("speakeasy", "full"):
+    if mode in ("speakeasy", "emulation", "full"):
         available, reason = check_speakeasy_availability()
         if not available:
             return redirect(url_for("index", message=reason), code=303)

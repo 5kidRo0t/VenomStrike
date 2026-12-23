@@ -43,3 +43,70 @@ COPY modules/third_party/pecheck.py /opt/tools/bin/pecheck.py
 RUN chmod 0755 /opt/tools/bin/pecheck.py && mkdir -p /input
 
 ENV PECHECK_OPTIONS=""
+
+# capa is kept out of /opt/tools to avoid dependency conflicts with FLOSS.
+# Pin the engine and its upstream rules/signatures to the same reviewed release.
+ARG CAPA_SPEC=flare-capa==10.0.0
+RUN apt-get update -o APT::Update::Error-Mode=any && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    python3 -m venv /opt/capa && \
+    /opt/capa/bin/pip --isolated install --index-url https://pypi.org/simple --no-cache-dir "$CAPA_SPEC" && \
+    /opt/capa/bin/pip check && \
+    git clone --depth 1 --branch v10.0.0 https://github.com/mandiant/capa.git /tmp/capa-source && \
+    test "$(git -C /tmp/capa-source rev-parse HEAD)" = '85813ebc5b99ccdbe43147e46796d0bd6700f30a' && \
+    git -C /tmp/capa-source submodule update --init --depth 1 rules && \
+    test "$(git -C /tmp/capa-source/rules rev-parse HEAD)" = '805f9eaccfb6a4e1ddffc809d71d1e2b5ccc15e5' && \
+    mkdir -p /opt/capa-data /opt/capa-cache && \
+    git -C /tmp/capa-source/rules archive HEAD | tar -x -C /opt/capa-data --transform='s,^,rules/,' && \
+    git -C /tmp/capa-source archive HEAD sigs LICENSE.txt | tar -x -C /opt/capa-data && \
+    printf '%s\n' '805f9eaccfb6a4e1ddffc809d71d1e2b5ccc15e5' > /opt/capa-data/rules-revision && \
+    printf '%s\n' '85813ebc5b99ccdbe43147e46796d0bd6700f30a' > /opt/capa-data/source-revision && \
+    rm -rf /tmp/capa-source && \
+    XDG_CACHE_HOME=/opt/capa-cache /opt/capa/bin/python -c "from pathlib import Path; import capa.rules; r = capa.rules.get_rules([Path('/opt/capa-data/rules')]); assert len(r.rules) > 500" && \
+    chmod -R a+rX /opt/capa-data /opt/capa-cache && \
+    /opt/capa/bin/capa --version
+
+# Offline model inference and PE parsers share the static sandbox's boundary,
+# but have their own venv to prevent conflicts with existing tools.
+ARG DIE_SPEC=die-python==0.5.0
+ARG DNFILE_SPEC=dnfile==0.18.0
+ARG DNCIL_SPEC=dncil==1.0.2
+ARG LIGHTGBM_SPEC=lightgbm==4.7.0
+ARG SIGNIFY_SPEC=signify==0.7.1
+RUN apt-get update -o APT::Update::Error-Mode=any && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    libatomic1 libgomp1 libgl1 libglib2.0-0t64 libdbus-1-3 libfontconfig1 libxkbcommon0 && \
+    rm -rf /var/lib/apt/lists/* && \
+    python3 -m venv /opt/intel && \
+    git init /tmp/ember-source && \
+    git -C /tmp/ember-source fetch --depth 1 https://github.com/FutureComputing4AI/EMBER2024.git 0ef753e81d98bf209f71b03cd331dfc190b5b54d && \
+    git -C /tmp/ember-source checkout --detach FETCH_HEAD && \
+    test "$(git -C /tmp/ember-source rev-parse HEAD)" = '0ef753e81d98bf209f71b03cd331dfc190b5b54d' && \
+    git init /tmp/oscrypto-source && \
+    git -C /tmp/oscrypto-source fetch --depth 1 https://github.com/wbond/oscrypto.git 1547f535001ba568b239b8797465536759c742a3 && \
+    git -C /tmp/oscrypto-source checkout --detach FETCH_HEAD && \
+    test "$(git -C /tmp/oscrypto-source rev-parse HEAD)" = '1547f535001ba568b239b8797465536759c742a3' && \
+    /opt/intel/bin/pip --isolated install --index-url https://pypi.org/simple --no-cache-dir \
+      /tmp/oscrypto-source /tmp/ember-source "pefile==2024.8.26" "$DIE_SPEC" "$DNFILE_SPEC" "$DNCIL_SPEC" "$LIGHTGBM_SPEC" "$SIGNIFY_SPEC" && \
+    /opt/intel/bin/pip check && rm -rf /tmp/ember-source /tmp/oscrypto-source
+COPY containers/ember_models.json /opt/ember_models.json
+COPY containers/fetch_ember_models.py /tmp/fetch_ember_models.py
+RUN python3 /tmp/fetch_ember_models.py && rm /tmp/fetch_ember_models.py && chmod -R a+rX /opt/ember-models
+COPY containers/inspect_intel.py /opt/inspect_intel.py
+RUN chmod 0444 /opt/inspect_intel.py /opt/ember_models.json
+
+# ILSpy is a static decompiler, not a CLR execution backend. Only the trusted
+# tool DLL is passed to dotnet; the sample is read as PE data from /input.
+RUN apt-get update -o APT::Update::Error-Mode=any && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates libicu76 libssl3t64 libgssapi-krb5-2 zlib1g && \
+    rm -rf /var/lib/apt/lists/*
+ENV DOTNET_ROOT=/opt/dotnet DOTNET_CLI_HOME=/tmp DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_NOLOGO=1 DOTNET_EnableDiagnostics=0 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
+COPY containers/fetch_ilspy.py /tmp/fetch_ilspy.py
+RUN python3 /tmp/fetch_ilspy.py && rm /tmp/fetch_ilspy.py && \
+    chmod -R a+rX /opt/dotnet /opt/ilspy && \
+    /opt/dotnet/dotnet /opt/ilspy/ilspycmd.dll --version
+COPY containers/inspect_cil.py /opt/inspect_cil.py
+RUN chmod 0444 /opt/inspect_cil.py

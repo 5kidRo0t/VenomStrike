@@ -147,7 +147,7 @@ class EmulationTests(unittest.TestCase):
                 url = '/sample/'+digest
                 page = client.get(url,base_url='http://127.0.0.1:8080')
                 self.assertEqual(page.status_code,200)
-                self.assertIn(b'UNSUPPORTED',page.data)
+                self.assertIn(b'Native Speakeasy emulation is not applicable',page.data)
                 self.assertIn(b'.NET (IL-only)',page.data)
                 self.assertNotIn(b'Full emulation report',page.data)
                 self.assertEqual(client.get(url+'/report/emulation').status_code,404)
@@ -176,18 +176,41 @@ class EmulationTests(unittest.TestCase):
             finally:
                 queue.close()
 
+    def test_queue_completes_when_native_emulation_not_applicable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            sample=root/'fixture'
+            sample.write_bytes(b'harmless')
+            digest=hashlib.sha256(sample.read_bytes()).hexdigest()
+            def analyze(source, **options):
+                return {'sha256':digest,'static_status':'completed',
+                        'speakeasy_status':'not_applicable','emulation_status':'not_applicable'}
+            queue=AnalysisQueue(root/'Queue',analyze,lambda source:digest)
+            try:
+                queue.enqueue(sample,'fixture.exe','emulation')
+                for _ in range(100):
+                    row=queue.jobs()[0]
+                    if row['status']=='completed':
+                        break
+                    time.sleep(.02)
+                self.assertEqual(row['status'],'completed')
+                self.assertIsNone(row['error'])
+                queue.begin_shutdown_if_idle()
+            finally:
+                queue.close()
+
     def test_partial_report_keeps_positive_evidence(self):
         metadata={'speakeasy_status':'partial','speakeasy_summary':{'scoring':
             {'version':1,'observed_api_events':True,'signals':['remote_memory_activity']}}}
         score=local_score(metadata)
         self.assertIn('Emulation API events (partial)',score['coverage'])
-        self.assertEqual(score['verdict'],'suspicious')
+        self.assertEqual(score['verdict'],'unknown')
         metadata['speakeasy_status']='unsupported'
         self.assertEqual(local_score(metadata)['verdict'],'unknown')
 
 
 class PipelineTests(unittest.TestCase):
-    def run_pipeline(self, pe, scan_effect, expected, *, use_cape=False):
+    def run_pipeline(self, pe, scan_effect, expected, *, use_cape=False, capa_fails=False):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             root=Path(tmp)
             repository=root/'Malware_Info'
@@ -201,6 +224,17 @@ class PipelineTests(unittest.TestCase):
             mock(venomstrike,'check_image_availability',return_value=(True,'fixture'))
             mock(venomstrike,'inspect_pe',return_value=pe)
             mock(venomstrike,'register_hashes')
+            from modules.analyzers import capa as capa_adapter
+            from modules import analyzer_registry
+            # Focus pipeline compatibility tests on existing capa and emulator.
+            # New intelligence routing has its own integration tests.
+            mock(analyzer_registry,'STRUCTURED_ANALYZERS',new=analyzer_registry.STRUCTURED_ANALYZERS[:1])
+            from tests.test_capa import fixture
+            def capa_fixture(image, path, command, **kwargs):
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                return subprocess.CompletedProcess([], 1 if capa_fails else 0,
+                    json.dumps(fixture(digest)).encode(), b'simulated failure' if capa_fails else b'')
+            capa_run = mock(capa_adapter,'run_isolated',side_effect=capa_fixture)
             mock(venomstrike,'scan_clamav',return_value={'status':'undetected'})
             static=mock(venomstrike,'analyze_with_hextopsy',return_value={tool:'COMPLETED' for tool in venomstrike.TOOLS})
             yara=mock(venomstrike,'scan_with_yara_binary',return_value=([],'COMPLETED'))
@@ -208,32 +242,40 @@ class PipelineTests(unittest.TestCase):
             cape=mock(venomstrike,'cape_session',side_effect=CapeAPIError('simulated unavailable CAPE'))
             scanner=mock(venomstrike,'scan_speakeasy',side_effect=scan_effect)
             result=venomstrike.analyze_sample(sample,use_speakeasy=True,use_cape=use_cape)
-            self.assertEqual(result['static_status'],'completed')
+            self.assertEqual(result['static_status'],'partial' if capa_fails else 'completed')
+            self.assertEqual(result['capa_status'],'failed' if capa_fails else 'completed')
+            capa_run.assert_called_once()
             self.assertEqual(result['speakeasy_status'],expected)
             self.assertEqual(json.loads((repository/result['sha256']/'metadata.json').read_text())['speakeasy_status'],expected)
             static.assert_called_once()
             yara.assert_called_once()
-            if pe.get('clr')=='il_only' or pe.get('architecture') not in ('x86','x64'):
+            if pe.get('clr') not in ('none','mixed_or_native') or pe.get('architecture') not in ('x86','x64'):
                 scanner.assert_not_called()
             else:
                 scanner.assert_called_once()
+            self.assertEqual(result['emulation_status'],expected)
+            self.assertNotIn('managed_emulation_status',result)
             if use_cape:
                 cape.assert_called_once()
             else:
                 cape.assert_not_called()
 
-    def test_managed_sample_skips_emulation_and_retains_static_analysis(self):
-        self.run_pipeline({'architecture':'x86','clr':'il_only'},None,'unsupported')
+    def test_managed_sample_skips_native_emulation_and_retains_static_analysis(self):
+        self.run_pipeline({'architecture':'x86','clr':'il_only'},None,'not_applicable')
         self.run_pipeline({'architecture':'ARM64','clr':'none'},None,'unsupported')
 
     def test_explicit_engine_rejection_and_failure_are_distinct(self):
         self.run_pipeline({'architecture':'x64','clr':'unknown'},UnsupportedEmulationError('unsupported'),'unsupported')
         self.run_pipeline({'architecture':'x64','clr':'none'},ContainerError('failed'),'failed')
 
+    def test_capa_failure_does_not_stop_cape_or_emulation(self):
+        self.run_pipeline({'architecture':'x64','clr':'none'},
+                          [{'execution_status':'reported','execution_reason':''}],'reported',use_cape=True,capa_fails=True)
+
     def test_partial_result_retained_and_cape_still_attempted_when_selected(self):
         self.run_pipeline({'architecture':'x64','clr':'mixed_or_native'},
                           [{'execution_status':'partial','execution_reason':'limit'}],'partial')
-        self.run_pipeline({'architecture':'x86','clr':'il_only'},None,'unsupported',use_cape=True)
+        self.run_pipeline({'architecture':'x86','clr':'il_only'},None,'not_applicable',use_cape=True)
 
 
 if __name__ == '__main__':

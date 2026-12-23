@@ -44,8 +44,8 @@
       <div><p class="detail-overline">SAMPLE REPORT</p><h1>{{ result.filename }}</h1><p class="detail-meta">{{ pe.get('format') or 'PE' }} · {{ pe.get('architecture') or 'Unknown architecture' }} · {{ '{:,.0f}'.format(result.size or 0) }} bytes {% if result.get('created_at') %} · Submitted {{ result.created_at[:19]|replace('T',' ') }} UTC{% endif %}</p></div>
     </div>
     <div class="verdict-box">
-      <div><span class="detail-overline">VERDICT</span><strong class="verdict-value">{{ view.verdict|capitalize }}</strong><div class="detail-family">{{ view.families|join(' · ') or 'No family identified' }}</div></div>
-      <div class="verdict-score"><span>Risk score</span><strong>{{ '%.1f'|format(score) if score is number else '—' }}<small>{% if score is number %}/10{% endif %}</small></strong>{% if view.risk.source %}<span>{{ view.risk.source }}</span>{% endif %}</div>
+      <div><span class="detail-overline">VERDICT</span><strong class="verdict-value">{{ 'Inconclusive' if view.verdict == 'unknown' else view.verdict|capitalize }}</strong><div class="detail-family">{{ view.families|join(' · ') or 'No family identified' }}</div></div>
+      <div class="verdict-score"><span>Risk score</span><strong>{{ '%.1f'|format(score) if score is number else '—' }}<small>{% if score is number %}/10{% endif %}</small></strong>{% if view.risk.source %}<span>{{ view.risk.source }} · unified</span>{% endif %}<span>Coverage: {{ view.risk.coverage_level|capitalize }}</span></div>
     </div>
   </div>
   <div class="detail-metrics">
@@ -78,6 +78,12 @@
           <dt>CLR runtime</dt><dd>{{ {'none':'No CLR header detected','il_only':'.NET (IL-only)','mixed_or_native':'CLR (mixed-mode / native / precompiled)','unknown':'Unknown or malformed CLR header'}.get(pe.get('clr'), 'Not inspected (legacy report)') }}</dd>
           <dt>PE timestamp</dt><dd>{{ pe.get('timestamp_utc') or 'Unavailable' }}</dd>
           <dt>File size</dt><dd>{{ '{:,}'.format(result.size or 0) }} bytes</dd>
+          {% set die = result.get('die_summary') or {} %}
+          {% if result.get('die_status') == 'completed' and die.get('schema') == 1 and die.get('sha256') == result.sha256 %}
+          {% for finding in die.get('findings', []) if finding.type not in ['Unknown',''] %}
+          <dt>{{ finding.type }}</dt><dd>{{ finding.name }}{% if finding.version %} · {{ finding.version }}{% endif %}{% if finding.info %} · {{ finding.info }}{% endif %}</dd>
+          {% endfor %}
+          {% endif %}
         </dl>
         {% set archive_file = stored_files.get('sample_zip') %}
         {% if archive_file %}
@@ -96,14 +102,29 @@
         <details class="detail-expand"><summary>PE sections <span>{{ pe.sections|length }}</span></summary>
         <div class="table-wrap"><table class="detail-table"><thead><tr><th>Section</th><th>Raw size</th><th>Virtual size</th><th>Entropy</th></tr></thead><tbody>{% for s in pe.sections %}<tr><td><code>{{ s.name }}</code></td><td>{{ s.raw_size }}</td><td>{{ s.virtual_size }}</td><td>{{ s.entropy }}</td></tr>{% endfor %}</tbody></table></div></details>
         {% endif %}
-        {% if view.risk.source == 'VenomStrike' %}
         <details class="detail-expand"><summary>Risk score details</summary>
-          <p class="muted small">Local heuristic v{{ view.risk.version }} · not a probability of infection. Evidence is capped at 10.</p>
-          {% for evidence in view.risk.evidence %}<div class="api-row"><span>{{ evidence.label }}</span><strong>+{{ '%g'|format(evidence.points) }}</strong></div>{% else %}<p class="muted small">No risk indicators scored. This does not establish safety.</p>{% endfor %}
+          <p class="muted small">Unified heuristic v{{ view.risk.version }} · not a calibrated probability. Correlated signals share evidence groups; total capped at 10.</p>
+          {% if view.risk.cape %}
+          <div class="api-row"><span>CAPE raw score (bounded fallback only)</span><strong>{{ ('%.1f'|format(view.risk.cape.score) ~ '/10') if view.risk.cape.score is number else '—' }}</strong></div>
+          <div class="api-row"><span>CAPE original verdict / target execution</span><strong>{{ view.risk.cape.verdict or 'Unknown' }} · {{ view.risk.cape.execution|replace('_',' ') }}</strong></div>
+          {% if view.risk.cape.load_errors %}<p class="notice">Target DLL loading errors: {{ view.risk.cape.load_errors|join(', ') }}</p>{% endif %}
+          {% endif %}
+          {% if view.risk.ember %}
+          <div class="api-row"><span>EMBER2024 · {{ view.risk.ember.model }} · raw classifier output</span><strong>{{ '%.4f'|format(view.risk.ember.score) }}</strong></div>
+          <p class="muted small">Feature version {{ view.risk.ember.feature_version }} · uncalibrated output, not proof of maliciousness.</p>
+          <details class="detail-expand"><summary>Model provenance</summary><p class="muted small">Source revision: <code>{{ view.risk.ember.source_revision }}</code></p><p class="muted small">Model SHA256: <code>{{ view.risk.ember.model_sha256 }}</code></p></details>
+          {% endif %}
+          {% for evidence in view.risk.evidence %}
+          <div class="api-row"><span>{{ evidence.group }} · {{ evidence.label }} <small>({{ evidence.source }})</small></span><strong>+{{ '%g'|format(evidence.points) }}</strong></div>
+          {% if evidence.corroboration %}<p class="muted small">Corroboration (not added again): {{ evidence.corroboration|join(' · ') }}</p>{% endif %}
+          {% if evidence.points != evidence.candidate_points %}<p class="muted small">Contribution limited by total score cap.</p>{% endif %}
+          {% else %}<p class="muted small">No risk indicators scored. This does not establish safety.</p>{% endfor %}
           <p class="muted small">Available evidence: {{ view.risk.coverage|join(', ') or 'None' }}.</p>
+          {% if view.risk.limitations %}<p class="muted small"><strong>Coverage limitations:</strong> {{ view.risk.limitations|join(' · ') }}</p>{% endif %}
         </details>
-        {% endif %}
       </section>
+      {% include "capa_section.html" %}
+      {% if pe.get('clr') != 'il_only' %}
       <section class="detail-panel panel">
         {% set emulation_status = result.get('speakeasy_status','not_requested') %}
         <div class="detail-heading"><h2>Emulated execution</h2><span class="inline-status">{{ 'COMPLETED' if emulation_status == 'reported' else emulation_status|replace('_',' ')|upper }}</span></div>
@@ -122,6 +143,10 @@
         {% if emu.events %}<details class="detail-expand"><summary>Recorded event types</summary>{% for event,count in emu.events.items() %}<div class="api-row"><span>{{ event|replace('_',' ') }}</span><strong>{{ count }}</strong></div>{% endfor %}</details>{% endif %}
         {% else %}<p class="muted">No emulation report available.</p>{% endif %}
       </section>
+      {% endif %}
+      {% if pe.get('clr') in ('il_only','mixed_or_native') %}
+      {% include "managed_static.html" %}
+      {% endif %}
       <section class="detail-panel panel">
         <div class="detail-heading"><h2>Behavioral signatures</h2><span class="count-pill">{{ view.signatures|length }}</span></div>
         {% if view.signatures %}
@@ -209,6 +234,12 @@
           {{ stored_report('dynamic_summary','CAPE summary') }}
           {{ stored_report('emulation','Full emulation report' if 'emulation' in view.reports else 'Previous emulation file') }}
           {{ stored_report('emulation_summary','Speakeasy summary') }}
+          {% if pe.get('clr') not in ('il_only','mixed_or_native') %}
+          {{ stored_report('cil','CIL disassembly report') }}
+          {{ stored_report('ilspy','Decompiled C# (text report)') }}
+          {% endif %}
+          {{ stored_report('dotscope','Legacy Dotscope report') }}
+          {{ stored_report('dotnetutils','Legacy DotNetUtils report') }}
         </div>
       </section>
     </aside>

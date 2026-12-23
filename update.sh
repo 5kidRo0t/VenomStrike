@@ -8,4 +8,5 @@ if [[ ! -x .venv/bin/python ]]; then
     echo "[!] Run bash install.sh first." >&2
     exit 1
 fi
+# Clean rebuild: removes old VenomStrike images first, then builds and verifies the new set. No rollback.
 exec .venv/bin/python -m modules.update_tools "$@"

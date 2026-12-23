@@ -42,7 +42,7 @@ Place install.sh alongside venomstrike.py and launch.sh, in the extracted
 VenomStrike project. Use a permanent directory owned by your normal user.
 
 Installs missing host packages, prepares the project Python virtual environment,
-builds the four rootless Podman analysis images, checks ClamAV signatures,
+builds the four rootless Podman analysis images (including offline capa, EMBER2024 and managed static analysis), checks ClamAV signatures,
 tests the analysis isolation with a harmless file, and registers the desktop icon.
 
 No CAPE installation, supervisor, services, virtual machines or configuration.
@@ -126,9 +126,11 @@ cd -- "$PROJECT"
 [[ "$PROJECT" != *:* && "$PROJECT" != *$'\n'* && "$PROJECT" != *$'\r'* && "$PROJECT" != *$'\t'* ]] || die "Use a project path without colons or control characters."
 for f in venomstrike.py launch.sh requirements.txt containers/Containerfile.static \
          containers/Containerfile.pe containers/Containerfile.clamav \
-         containers/speakeasy/Containerfile containers/inspect_pe.py \
+         containers/speakeasy/Containerfile containers/inspect_cil.py containers/fetch_ilspy.py containers/inspect_pe.py containers/inspect_intel.py containers/ember_models.json containers/fetch_ember_models.py \
          modules/third_party/pecheck.py modules/container_manager.py containers/versions.json \
-         modules/update_tools.py modules/image_update.py modules/engine_state.py static/images/logo.png; do
+         modules/update_tools.py modules/image_update.py modules/engine_state.py \
+         modules/analyzer_registry.py modules/analyzers/managed_static.py modules/analyzers/__init__.py modules/analyzers/capa.py modules/analyzers/intelligence.py \
+         templates/capa_section.html templates/intelligence_section.html templates/managed_static.html static/images/logo.png; do
     [[ -f "$f" && ! -L "$f" ]] || die "Missing or unexpected project file: $f"
 done
 [[ -d modules/yar_rules && ! -L modules/yar_rules ]] || die "Missing YARA rules directory."
@@ -592,7 +594,9 @@ fi
 # The installer and standalone updater use the same staged image build,
 # isolation smoke tests and atomic activation. FD 9 is the worker lock.
 stage="rootless container images and isolation tests"
-say "Building and verifying the analysis images (existing images are retained)."
+say "Building and verifying the analysis images. Compilation and model downloads may take considerable time."
+say "Old VenomStrike images are removed before building; rollback is disabled."
+say "Recommended free disk space: at least 20 GB (provisional; build peaks vary)."
 "$PY" -m modules.update_tools --lock-fd 9
 
 stage="desktop launcher"

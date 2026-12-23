@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "active": {
+    "created_at": "2026-12-23T12:13:46.883719+00:00",
+    "images": {
+      "static": {
+        "id": "a6871471b80bf606278663a88f773d376e174b1f92622fc9271d7fe53328c574",
+        "tag": "localhost/venomstrike-static:gen-db878623bd374ec5a7dd97802a52f070",
+        "versions": {
+          "thrember": "0.1.0",
+          "lightgbm": "4.7.0",
+          "signify": "0.7.1",
+          "oscrypto": "1.3.0",
+          "die-python": "0.5.0",
+          "dnfile": "0.18.0",
+          "dncil": "1.0.2",
+          "ILSpyCmd": "10.1.1.8388",
+          ".NET runtime": "Microsoft.NETCore.App 10.0.16 [/opt/dotnet/shared/Microsoft.NETCore.App]",
+          "CIL adapter SHA256": "19393b5c56b979e4488e64115bfd6990b00bb738837a2558cbc8c73982ad6447",
+          "EMBER2024 source commit": "0ef753e81d98bf209f71b03cd331dfc190b5b54d",
+          "oscrypto source commit": "1547f535001ba568b239b8797465536759c742a3",
+          "EMBER2024 Win32 SHA256": "b1e9fc174e4fcc6c0aba3ff29eb6d96ee9e240057f76940a8a1d6009ac0a4267",
+          "EMBER2024 Win64 SHA256": "8eddddc26eb346d74810a0dfcc672342eca5709ece4da259934d6d3c77ca971b",
+          "EMBER2024 Dot_Net SHA256": "cbd91b4a823d5dac3f56f38640a5599836501ccbd4fcce273d28c9aed0afc24c",
+          "EMBER2024 PE SHA256": "4252027863492ac138785c8c18576f43dad77d00faddc14e8c0072e8db419f99",
+          "flare-capa": "10.0.0",
+          "capa rules commit": "805f9eaccfb6a4e1ddffc809d71d1e2b5ccc15e5",
+          "capa signatures source commit": "85813ebc5b99ccdbe43147e46796d0bd6700f30a",
+          "binutils": "2.44-3",
+          "binwalk": "2.4.3+dfsg1-2+deb13u1",
+          "libimage-exiftool-perl": "13.25+dfsg-1",
+          "python3-binwalk": "2.4.3+dfsg1-2+deb13u1",
+          "pefile": "2024.8.26",
+          "peframe-ds": "7.0.0",
+          "flare-floss": "4.0.0a2",
+          "platformdirs": "4.16.0",
+          "yara-python": "4.5.4",
+          "pyzipper": "0.4.0",
+          "pecheck.py SHA256": "2375c8b883640a22a72d958db03273417723b33d1a435c442003e0321c8949b2"
+        }
+      },
+      "pe": {
+        "id": "7dcd96496bfda2830bb978473a9d5756a3e18d06acac5e2c4fe847b72989fbda",
+        "tag": "localhost/venomstrike-pe:gen-db878623bd374ec5a7dd97802a52f070",
+        "versions": {
+          "yara": "4.5.2-1",
+          "pefile": "2024.8.26"
+        }
+      },
+      "clamav": {
+        "id": "2f3d96e2b7ba716abf9969a6ad32804903f509754fc11d348bc02706e19c065f",
+        "tag": "localhost/venomstrike-clamav:gen-db878623bd374ec5a7dd97802a52f070",
+        "versions": {
+          "clamav": "1.4.6+dfsg-1~deb13u1"
+        }
+      },
+      "speakeasy": {
+        "id": "4ab8a4828f0951827ea4865ebc4ec421fba0f56c547e32ef5f60f761aff34dff",
+        "tag": "localhost/venomstrike-speakeasy:gen-db878623bd374ec5a7dd97802a52f070",
+        "versions": {
+          "speakeasy-emulator": "2.2.0"
+        }
+      }
+    }
+  },
+  "previous": null
+}

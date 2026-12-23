@@ -1,0 +1,43 @@
+<section class="detail-panel panel">
+  <div class="detail-heading"><h2>Managed static analysis · .NET</h2></div>
+  <p class="muted small">Metadata, CIL disassembly and reconstructed C# are static evidence, not executed instructions or observed behavior. Obfuscation or malformed metadata may restrict coverage.</p>
+  {% set dotnet = result.get('dotnet_summary') or {} %}
+  <div class="subsection"><h3>CLR metadata · dnfile <span class="inline-status">{{ result.get('dotnet_status','not_requested')|replace('_',' ') }}</span></h3>
+    {% if dotnet.get('sha256') == result.sha256 %}
+      <dl class="compact-facts"><dt>Metadata version</dt><dd>{{ dotnet.get('metadata_version') or 'Unknown' }}</dd><dt>Assembly</dt><dd>{{ dotnet.get('assembly',[])|join(' · ') or 'Not available' }}</dd></dl>
+      {% set tables=dotnet.get('table_counts',{}) %}
+      {% if tables.get('Assembly',0)>1 %}<p class="notice">Nonconforming CLR metadata: Assembly table contains {{ tables.Assembly }} rows (maximum one). This is not proof of maliciousness.</p>{% endif %}
+      {{ metric_table(tables, {'TypeDef':'Defined types','TypeRef':'Referenced types','MethodDef':'Method definitions','MemberRef':'Member references','AssemblyRef':'Assembly references','ImplMap':'P/Invoke mappings','ManifestResource':'Resources','ModuleRef':'Module references'}) }}
+      {% for key,label in (('references','Assembly references'),('native_modules','Native module names'),('pinvoke_names','P/Invoke names'),('resources','Resource names')) %}
+        {% if dotnet.get(key) %}<details class="detail-expand"><summary>{{ label }}</summary>{% for name in dotnet[key] %}<div class="api-row"><code>{{ name }}</code></div>{% endfor %}</details>{% endif %}
+      {% endfor %}
+    {% endif %}
+    {% if result.get('dotnet_error') %}<p class="notice">{{ result.dotnet_error }}</p>{% endif %}
+  </div>
+  {% set cil=result.get('cil_summary') or {} %}
+  <div class="subsection"><h3>CIL disassembly · dncil <span class="inline-status">{{ result.get('cil_status','not_requested')|replace('_',' ') }}</span></h3>
+    {% if result.get('cil_error') %}<p class="notice">{{ result.cil_error }}</p>{% endif %}
+    {% if cil.get('sha256') == result.sha256 %}
+      {% if result.get('cil_status') not in ('completed','partial') %}<p class="muted small">Previous retained summary.</p>{% endif %}
+      {{ metric_table(cil, {'method_count':'Method definitions','methods_examined':'Methods examined','methods_disassembled':'Methods disassembled','instruction_count':'CIL instructions decoded','no_cil_body':'No managed IL body','method_errors':'Body parse errors'}) }}
+      {% if cil.get('limitations') %}<ul class="muted small">{% for issue in cil.limitations %}<li>{{ issue }}</li>{% endfor %}</ul>{% endif %}
+      {% if cil.get('types') %}<details class="detail-expand"><summary>Defined type names (preview)</summary>{% for name in cil.types %}<div class="api-row"><code>{{ name }}</code></div>{% endfor %}</details>{% endif %}
+      {% if cil.get('calls') %}<details class="detail-expand"><summary>Static call / method references (not executed)</summary>{% for item in cil.calls %}<div class="api-row"><code>{{ item.target }}</code><span>{{ item.count }}</span></div>{% endfor %}</details>{% endif %}
+      <p class="muted small">dncil {{ cil.version }} · dnfile {{ cil.dnfile_version }}</p>
+    {% endif %}
+    {{ stored_report('cil','CIL disassembly report') }}
+  </div>
+  {% set ilspy=result.get('ilspy_summary') or {} %}
+  <div class="subsection"><h3>C# decompilation · ILSpyCmd <span class="inline-status">{{ result.get('ilspy_status','not_requested')|replace('_',' ') }}</span></h3>
+    {% if result.get('ilspy_error') %}<p class="notice">{{ result.ilspy_error }}</p>{% endif %}
+    {% if ilspy.get('sha256') == result.sha256 %}
+      {% if result.get('ilspy_status') != 'completed' %}<p class="muted small">Previous retained summary.</p>{% endif %}
+      <p class="muted small">ILSpyCmd {{ ilspy.version }} · {{ '{:,}'.format(ilspy.lines) }} lines of reconstructed C#. Output can be incomplete or incorrect; it is not original source code.</p>
+    {% endif %}
+    {{ stored_report('ilspy','Decompiled C# (text report)') }}
+    <p class="muted small">Reports can be downloaded or deleted individually. Compact summaries are retained. Do not compile or run reconstructed code.</p>
+  </div>
+  {% if result.get('pe',{}).get('clr') == 'il_only' %}
+    <p class="muted small">Native Speakeasy emulation is not applicable to IL-only samples. CAPE is available separately if configured and explicitly selected.</p>
+  {% endif %}
+</section>
