@@ -1,5 +1,5 @@
 <p align="center">
-  <img width="240" alt="VenomStrike" src="https://github.com/user-attachments/assets/318995c2-4c37-452e-8c46-8604e509c24d" />
+  <img width="666" alt="VenomStrike" src="https://github.com/user-attachments/assets/318995c2-4c37-452e-8c46-8604e509c24d" />
 </p>
 
 # VenomStrike 2.0 — by 5kidRo0t | Code generation and development in collaboration with ChatGPT (OpenAI)
