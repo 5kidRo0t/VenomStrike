@@ -109,3 +109,19 @@ def unlink_payload(root, sha256, digest):
             raise OSError("Payload changed during deletion")
         os.unlink(filename, dir_fd=fd)
         return info.st_size
+
+
+def open_report_file(root, sha256, filename):
+    """Open a fixed report as a verified regular file, without following symlinks."""
+    with sample_directory(root, sha256) as parent:
+        info = regular_file(parent, filename)
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            current = os.fstat(fd)
+            if (not stat.S_ISREG(current.st_mode) or current.st_uid != os.getuid()
+                    or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)):
+                raise PermissionError("Unsafe report file")
+            return os.fdopen(fd, 'rb'), current.st_size
+        except BaseException:
+            os.close(fd)
+            raise

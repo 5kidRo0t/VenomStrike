@@ -4,6 +4,7 @@
 
 import json
 from pathlib import Path
+from .risk_sources import cape_execution
 
 
 class CapeParserError(Exception):
@@ -124,6 +125,8 @@ def extract_signatures(report):
             "description": signature.get("description"),
             "severity": signature.get("severity"),
             "confidence": signature.get("confidence"),
+            "weight": signature.get("weight"),
+            "alert": signature.get("alert"),
             "categories": as_list(signature.get("categories")),
             "families": as_list(signature.get("families"))
         })
@@ -163,7 +166,8 @@ def parse_report(report):
         "analysis_information": extract_analysis_information(report),
         "detections": extract_detections(report),
         "signatures": extract_signatures(report),
-        "statistics": extract_statistics(report)
+        "statistics": extract_statistics(report),
+        "scoring": cape_execution(report)
     }
 
 

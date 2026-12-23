@@ -176,10 +176,11 @@ def project_emulation(report):
                 processes=len(items(report.get('processes'))),
                 scoring=emulation_scoring_summary(report))
 
-def read_projection(directory, filename, project, warnings):
+def read_projection(directory, filename, project, warnings, *, cache_suffix='.view.json',
+                    projection_version=None, text_input=False, max_bytes=MAX_JSON):
     source = directory / filename
-    cache = directory / (filename + '.view.json')
-    version = CAPE_VERSION if filename == 'cape.json' else VERSION
+    cache = directory / (filename + cache_suffix)
+    version = projection_version if projection_version is not None else (CAPE_VERSION if filename == 'cape.json' else VERSION)
     if source.is_symlink():
         return {}
     if not source.is_file():
@@ -206,11 +207,16 @@ def read_projection(directory, filename, project, warnings):
                     return saved['data']
             except (OSError,ValueError,AttributeError):
                 pass
-        if info.st_size > MAX_JSON:
+        if info.st_size > max_bytes:
             raise ValueError('Report exceeds projection size limit')
-        with source.open(encoding='utf-8') as stream:
-            report = json.load(stream)
-        if not isinstance(report, dict):
+        with source.open(encoding='utf-8', errors='replace' if text_input else 'strict') as stream:
+            if text_input:
+                report = stream.read(max_bytes + 1)
+                if len(report) > max_bytes:
+                    raise ValueError('Text report exceeds projection limit')
+            else:
+                report = json.load(stream)
+        if not text_input and not isinstance(report, dict):
             raise ValueError('Invalid report format')
         data = project(report)
         # Atomic cache; the source JSON is never rewritten.
@@ -230,15 +236,17 @@ def write_projection(directory, cache, content):
         Path(name).unlink(missing_ok=True)
 
 
-def retain_projection(directory, filename, project):
+def retain_projection(directory, filename, project, *, cache_suffix='.view.json',
+                      projection_version=None, text_input=False, max_bytes=MAX_JSON):
     """Preserve compact UI data, not the full report, before manual removal."""
     source = directory / filename
-    data = read_projection(directory, filename, project, [])
+    data = read_projection(directory, filename, project, [], cache_suffix=cache_suffix,
+                           projection_version=projection_version, text_input=text_input, max_bytes=max_bytes)
     if not data:
         return
     info = source.stat()
-    version = CAPE_VERSION if filename == 'cape.json' else VERSION
-    write_projection(directory, directory / (filename + '.view.json'),
+    version = projection_version if projection_version is not None else (CAPE_VERSION if filename == 'cape.json' else VERSION)
+    write_projection(directory, directory / (filename + cache_suffix),
                      {'identity': [version, info.st_size, info.st_mtime_ns],
                       'data': data, 'retained_after_delete': True})
 
@@ -293,8 +301,11 @@ def build_view(sample, directory, reports):
     available_reports = {key: filename for key,filename in reports.items()
                          if (key not in ('emulation','emulation_summary') or emulation_available)
                          and not (directory/filename).is_symlink() and (directory/filename).is_file()}
+    capa = mapping(sample.get('capa_summary'))
+    if capa.get('schema') != 1 or capa.get('sha256') != sample.get('sha256'):
+        capa = {}
     risk = assessment(sample)
     return dict(verdict=risk["verdict"], risk=risk, detections=detections, av=av, av_signatures=signatures,
                 yara=list(dict.fromkeys(rule_names)), signatures=signatures_behavior, stats=stats,
-                dynamic=dynamic, emulation=emulation, warnings=warnings, reports=available_reports,
+                dynamic=dynamic, emulation=emulation, capa=capa, warnings=warnings, reports=available_reports,
                 families=list({f.casefold():f for f in items(detections.get('families')) if isinstance(f,str)}.values()))

@@ -16,6 +16,12 @@ STATIC_STAGES = (
     ("floss", 5, "FLOSS"),
     ("strings", 5, "Strings"),
     ("yara", 10, "YARA scan"),
+    ("capa", 15, "capa capabilities"),
+    ("ember", 8, "EMBER2024 classifier"),
+    ("die", 4, "Detect It Easy"),
+    ("dotnet", 4, ".NET metadata (when applicable)"),
+    ("cil", 5, "CIL disassembly (when applicable)"),
+    ("ilspy", 5, "C# decompilation (when applicable)"),
 )
 CAPE_STAGES = (
     ("cape_start", 3, "Starting CAPE sandbox"),
@@ -30,8 +36,8 @@ _current = ContextVar("analysis_progress", default=None)
 
 def stage_plan(mode):
     stages = STATIC_STAGES
-    if mode in ("speakeasy", "full"):
-        stages += (("speakeasy", 15, "Speakeasy emulation"),)
+    if mode in ("speakeasy", "emulation", "full"):
+        stages += (("speakeasy", 15, "Native PE emulation (when applicable)"),)
     if mode in ("cape", "full"):
         stages += CAPE_STAGES
     return stages + (FINAL_STAGE,)

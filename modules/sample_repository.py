@@ -2,7 +2,8 @@
 import json
 import re
 from pathlib import Path
-from .scoring_engine import assessment, VERSION as SCORING_VERSION
+from .scoring_engine import assessment, EMULATION_SCHEMA_VERSION as SCORING_VERSION, emulation_scoring_summary
+from .risk_sources import cape_execution, text_evidence, TEXT_LIMIT, TEXT_SCHEMA, CAPE_SCHEMA
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -30,24 +31,68 @@ def get_sample(sha256):
             metadata = json.load(file)
 
         if isinstance(metadata, dict) and metadata.get("sha256") == sha256:
-            # Backward compatibility: old emulation metadata had only field
-            # names and byte counts. Build the compact projection once; never
-            # reload the raw report on every dashboard request.
-            summary = metadata.get("speakeasy_summary")
-            if metadata.get("speakeasy_status") == "reported" and (
-                    not isinstance(summary, dict) or not isinstance(summary.get("scoring"), dict)
-                    or summary["scoring"].get("version") != SCORING_VERSION):
-                from .sample_view import read_projection, project_emulation
-                projection = read_projection(directory, "speakeasy.json", project_emulation, [])
-                scoring = projection.get("scoring")
-                if isinstance(scoring, dict):
-                    metadata["speakeasy_summary"] = {**(summary if isinstance(summary, dict) else {}),
-                                                     "scoring": scoring}
+            hydrate_risk_evidence(metadata, directory)
             return metadata
     except (OSError, ValueError, UnicodeError, RecursionError) as error:
         print(f"[REPOSITORY] {sha256}: {error}")
 
     return None
+
+
+def hydrate_risk_evidence(metadata, directory):
+    """Upgrade old summaries lazily; cache only bounded compact projections.
+
+    New jobs persist these same projections in metadata. No file is executed,
+    no network used, and a missing/deleted raw report does not imply zero risk.
+    """
+    from .sample_view import read_projection
+    digest = metadata.get('sha256')
+    summary = _mapping(metadata.get('speakeasy_summary'))
+    if metadata.get('speakeasy_status') in ('reported','partial') and _mapping(summary.get('scoring')).get('version') != SCORING_VERSION:
+        def emu_project(report):
+            if report.get('sha256') and report['sha256'] != digest:
+                return {}
+            return {**emulation_scoring_summary(report), 'sha256':report.get('sha256')}
+        projection = read_projection(directory,'speakeasy.json',emu_project,[],cache_suffix='.risk.json',
+                                     projection_version=SCORING_VERSION,max_bytes=64*1024*1024)
+        if projection and projection.get('sha256') in (None,digest):
+            metadata['speakeasy_summary'] = {**summary,'scoring':projection}
+        elif not summary.get('scoring') and not (directory/'speakeasy.json').is_file():
+            # Old retained UI projections remain readable; never upgrade their
+            # old schema or invent the newer signals.
+            from .sample_view import project_emulation
+            old = read_projection(directory,'speakeasy.json',project_emulation,[]).get('scoring')
+            if isinstance(old,dict):
+                metadata['speakeasy_summary'] = {**summary,'scoring':old}
+    cape = _mapping(metadata.get('cape_summary'))
+    if metadata.get('cape_status') == 'reported' and _mapping(cape.get('scoring')).get('schema') != CAPE_SCHEMA:
+        projection = read_projection(directory,'cape.json',cape_execution,[],cache_suffix='.risk.json',
+                                     projection_version=CAPE_SCHEMA,max_bytes=64*1024*1024)
+        if projection.get('sha256') == digest and digest:
+            metadata['cape_summary'] = {**cape,'scoring':projection}
+    metadata['text_scoring'] = collect_text_scoring(metadata,directory)
+    return metadata
+
+def collect_text_scoring(metadata, directory):
+    from .sample_view import read_projection
+    digest = metadata.get('sha256')
+    previous = _mapping(metadata.get('text_scoring'))
+    results = {}
+    if not digest:
+        return results
+    for tool in ('floss','strings'):
+        if _mapping(metadata.get('hextopsy')).get(tool) != 'COMPLETED':
+            continue
+        saved = _mapping(previous.get(tool))
+        if saved.get('schema') == TEXT_SCHEMA and saved.get('sha256') == digest:
+            results[tool] = saved
+            continue
+        projection = read_projection(directory,tool+'.txt',
+            lambda raw: {**text_evidence(raw),'sha256':digest}, [], cache_suffix='.risk.json',
+            projection_version=TEXT_SCHEMA,text_input=True,max_bytes=TEXT_LIMIT)
+        if projection.get('sha256') == digest:
+            results[tool] = projection
+    return results
 
 
 def get_samples():
@@ -96,6 +141,7 @@ def get_dashboard_samples():
             "verdict": risk["verdict"],
             "score": risk["score"],
             "score_source": risk["source"],
+            "coverage_level": risk["coverage_level"],
             "families": _strings(detections.get("families")),
             "architecture": pe.get("architecture"),
             "format": pe.get("format"),

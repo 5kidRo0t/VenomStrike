@@ -186,14 +186,14 @@ class AnalysisQueue:
                 with cancellation_scope(self.current_cancel), progress_scope(
                         row['mode'], lambda percent, stage: self._record_progress(row['id'], percent, stage)):
                     result = self.analyze(folder / row['filename'], use_cape=row['mode'] in ('cape','full'),
-                                          use_speakeasy=row['mode'] in ('speakeasy','full'), created_at=row['created_at'])
+                                          use_speakeasy=row['mode'] in ('speakeasy','emulation','full'), created_at=row['created_at'])
                     complete = result['static_status']=='completed' and (row['mode'] not in ('cape','full') or
                         (result['cape_status']=='reported' and result.get('cape_cleanup_status')=='completed'))
-                    complete = complete and (row['mode'] not in ('speakeasy','full') or result.get('speakeasy_status') == 'reported')
+                    complete = complete and (row['mode'] not in ('speakeasy','emulation','full') or result.get('emulation_status',result.get('speakeasy_status')) in ('reported','not_applicable'))
                     status = 'completed' if complete else 'partial'
                     digest = result['sha256']
-                    error = '; '.join(str(e) for e in (result.get('cape_error') if row['mode'] in ('cape','full') else None,
-                            result.get('speakeasy_error') if row['mode'] in ('speakeasy','full') else None) if e) or None
+                    error = '; '.join(str(e) for e in (*(result.get(f'{key}_error') for key in ('capa','ember','die','dotnet','cil','ilspy')), result.get('cape_error') if row['mode'] in ('cape','full') else None,
+                            result.get('speakeasy_error') if row['mode'] in ('speakeasy','emulation','full') else None) if e) or None
                     report_stage("finalize")
             except AnalysisCancelled:
                 status = 'cancelled'
